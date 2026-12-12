@@ -5,6 +5,8 @@ All notable changes to Pi SkyHarbor Feeder (formerly pi-sdr-feeder). Newest firs
 ## 1.5.1 — 2026-12-12
 
 - Home page: **AIShub** and **aprs.fi** appear in "Your networks" when AIS-catcher is set up to send to them, with a green or red dot for whether AIS-catcher is running. SkyHarbor only checks the host names in AIS-catcher's settings; keys and passwords are never shown.
+- Installer: the status page joins the `aiscatcher` group so it can read AIS-catcher's settings, which only that group can read. Existing installs can add it with:
+  `printf '[Service]\nSupplementaryGroups=aiscatcher\n' | sudo tee /etc/systemd/system/sdr-status.service.d/ais-read.conf` (after `sudo mkdir -p /etc/systemd/system/sdr-status.service.d`), then `sudo systemctl daemon-reload && sudo systemctl restart sdr-status`.
 
 ## 1.5.0 — 2026-12-10
 

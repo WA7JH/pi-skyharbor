@@ -17,7 +17,7 @@
 # =============================================================================
 set -u
 
-SKYHARBOR_VERSION=1.5.0
+SKYHARBOR_VERSION=1.5.1
 
 LOG=/var/log/pi-sdr-feeder.log
 STATE=/etc/pi-sdr-feeder.conf
@@ -377,6 +377,12 @@ RestartSec=5
 [Install]
 WantedBy=multi-user.target
 EOF
+# AIS-catcher's settings are readable only by its own group (they hold sharing keys).
+# Joining that group lets the home page see which ship networks are set up.
+if getent group aiscatcher >/dev/null 2>&1; then
+  mkdir -p /etc/systemd/system/sdr-status.service.d
+  printf '[Service]\nSupplementaryGroups=aiscatcher\n' > /etc/systemd/system/sdr-status.service.d/ais-read.conf
+fi
 systemctl daemon-reload
 systemctl enable sdr-status >/dev/null 2>&1; systemctl restart sdr-status
 ok "Status page on port 8095."
