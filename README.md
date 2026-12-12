@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/skyharbor-logo.svg" width="160" alt="SkyHarbor logo"></p>
+
 # Pi SkyHarbor Feeder
 
 *Imagined by WA7JH · Built by Claude*
@@ -155,6 +157,7 @@ This project glues together other people's work:
 [ADS-B Exchange feed client](https://www.adsbexchange.com/),
 [AIS-catcher](https://github.com/jvde-github/AIS-catcher) (jvde-github).
 The SkyHarbor map uses [Leaflet](https://leafletjs.com/) with the [OpenStreetMap](https://www.openstreetmap.org/copyright) map.
+The SkyHarbor logo's letters are drawn from [Space Grotesk](https://github.com/floriankarsten/space-grotesk) (SIL Open Font License).
 It downloads each one from its official source at install time. This project isn't affiliated with any of those networks.
 
 Pi SkyHarbor Feeder is an independent hobby project. It isn't affiliated with Phoenix Sky Harbor International Airport or with any of the tracking networks above.

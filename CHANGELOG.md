@@ -2,6 +2,11 @@
 
 All notable changes to Pi SkyHarbor Feeder (formerly pi-sdr-feeder). Newest first.
 
+## 1.6.0 — 2026-12-12
+
+- **SkyHarbor logo:** the "SH" monogram with a plane overhead and a wave beneath. It's the browser-tab icon and sits beside the name on the status page, map and home page, and heads the README.
+- Logo files in `assets/`: `skyharbor-logo.svg` (full) and `skyharbor-icon.svg` (simplified for small sizes). The Pi also serves them at `/logo.svg` and `/favicon.svg` on port 8095.
+
 ## 1.5.1 — 2026-12-12
 
 - Home page: **AIShub** and **aprs.fi** appear in "Your networks" when AIS-catcher is set up to send to them, with a green or red dot for whether AIS-catcher is running. SkyHarbor only checks the host names in AIS-catcher's settings; keys and passwords are never shown.
