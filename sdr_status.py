@@ -21,7 +21,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = 8095
-VERSION = "1.5.0"
+VERSION = "1.5.1"
 
 # One entry per dongle, matched by the serial number written to its EEPROM.
 # The installer writes /opt/sdr-status/dongles.json; these are the defaults.
@@ -480,7 +480,13 @@ NETWORKS = [
      "installed": "/etc/fr24feed.ini"},
     {"title": "aiscatcher.org", "url": "https://www.aiscatcher.org/", "proc": "AIS-catcher",
      "installed": "/etc/AIS-catcher/config.json"},
+    # Ship networks set up as extra AIS-catcher outputs: listed when its settings mention them.
+    {"title": "AIShub", "url": "https://www.aishub.net/", "proc": "AIS-catcher",
+     "ais_output": "aishub.net"},
+    {"title": "aprs.fi", "url": "https://aprs.fi/", "proc": "AIS-catcher",
+     "ais_output": "aprs.fi"},
 ]
+AIS_CONFIG = "/etc/AIS-catcher/config.json"
 _home_cache = {"t": 0.0, "data": None}
 
 
@@ -529,7 +535,16 @@ def home_data():
         t.join()
     procs = _procs()
 
+    try:
+        with open(AIS_CONFIG) as f:
+            ais_cfg = json.load(f)
+        ais_outputs = json.dumps([ais_cfg.get(k) for k in ("udp", "tcp", "http")])
+    except (OSError, ValueError):
+        ais_outputs = ""
+
     def listed(item, up):
+        if item.get("ais_output"):   # only the host name is checked; nothing secret is shown
+            return item["ais_output"] in ais_outputs
         return up or item.get("self") or bool(item.get("installed") and os.path.exists(item["installed"]))
 
     pages = []

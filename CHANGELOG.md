@@ -2,6 +2,10 @@
 
 All notable changes to Pi SkyHarbor Feeder (formerly pi-sdr-feeder). Newest first.
 
+## 1.5.1 — 2026-12-12
+
+- Home page: **AIShub** and **aprs.fi** appear in "Your networks" when AIS-catcher is set up to send to them, with a green or red dot for whether AIS-catcher is running. SkyHarbor only checks the host names in AIS-catcher's settings; keys and passwords are never shown.
+
 ## 1.5.0 — 2026-12-10
 
 - SkyHarbor map: opens on your own station instead of Puget Sound. Until the Pi knows its location it opens on a world view.
