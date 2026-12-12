@@ -21,7 +21,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = 8095
-VERSION = "1.5.1"
+VERSION = "1.6.0"
 
 # One entry per dongle, matched by the serial number written to its EEPROM.
 # The installer writes /opt/sdr-status/dongles.json; these are the defaults.
@@ -170,6 +170,24 @@ def status():
     others = [{"serial": k or "(none)", **v} for k, v in usb.items() if k not in known]
     return {"host": socket.gethostname(), "time": time.strftime("%H:%M:%S"), "version": VERSION,
             "dongles": cards, "others": others}
+
+
+# ---------------------------------------------------------------- logo --------
+# The SkyHarbor "SH" monogram: ICON for browser tabs and page headers, LOGO for
+# anything bigger. Same files as assets/ in the repository.
+ICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200" role="img" aria-label="SkyHarbor">
+<rect x="4" y="4" width="192" height="192" rx="44" fill="#14181d"/>
+<path d="M66.9 139.6Q57.9 139.6 50.9 136.3Q44 133.1 40.1 127Q36.1 121 36.1 112.5V109.3H50.7V112.5Q50.7 119.5 55.1 123Q59.4 126.6 66.9 126.6Q74.6 126.6 78.3 123.6Q82.1 120.5 82.1 115.8Q82.1 110.9 78 108.7Q73.9 106.5 66.3 104.8L63.7 104.3Q55.6 102.5 49.9 99.8Q44.1 97 41 92.5Q37.9 88 37.9 80.9Q37.9 70.1 45.5 64.1Q53 58 65.6 58Q74 58 80.5 60.9Q87.1 63.7 90.8 69.4Q94.6 75.1 94.6 83.6V86.9H80V83.6Q80 76.8 76.2 73.9Q72.3 71 65.6 71Q58.9 71 55.7 73.5Q52.5 76.1 52.5 80.4Q52.5 84.8 55.8 87.2Q59.2 89.5 66.3 91.1L68.8 91.6Q77.2 93.4 83.5 96.2Q89.7 99 93.1 103.6Q96.6 108.2 96.6 115.4Q96.6 122.5 93 128Q89.3 133.4 82.7 136.5Q76 139.6 66.9 139.6ZM101.6 138V59.6H116.4V92H145.5V59.6H160.3V138H145.5V105.4H116.4V138Z" fill="#e8ecf0"/>
+<path d="M30 168 q17.5 -12 35 0 t35 0 t35 0 t35 0" fill="none" stroke="#2fc4a8" stroke-width="12" stroke-linecap="round"/>
+</svg>"""
+LOGO_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200" role="img" aria-label="SkyHarbor">
+<rect x="4" y="4" width="192" height="192" rx="44" fill="#14181d"/>
+<rect x="4" y="4" width="192" height="192" rx="44" fill="none" stroke="#2c343d" stroke-width="3"/>
+<path d="M30 72 Q70 22 150 46" fill="none" stroke="#4ea3ff" stroke-width="3" stroke-dasharray="2 9" stroke-linecap="round"/>
+<g transform="translate(144 26) scale(1.6) rotate(72 12 12)"><path d="M12 2 L13.6 9 L21 13 L21 14.6 L13.6 12.6 L13.2 18.4 L15.6 20.2 L15.6 21.6 L12 20.6 L8.4 21.6 L8.4 20.2 L10.8 18.4 L10.4 12.6 L3 14.6 L3 13 L10.4 9 Z" fill="#4ea3ff"/></g>
+<path d="M72.4 143.3Q64.9 143.3 59.2 140.6Q53.5 138 50.3 133Q47.1 128 47.1 121V118.4H59V121Q59 126.8 62.6 129.7Q66.2 132.6 72.4 132.6Q78.6 132.6 81.7 130.1Q84.8 127.6 84.8 123.8Q84.8 119.7 81.4 117.9Q78.1 116.1 71.8 114.8L69.7 114.3Q63.1 112.8 58.3 110.6Q53.6 108.3 51.1 104.6Q48.5 101 48.5 95.1Q48.5 86.2 54.8 81.3Q61 76.3 71.3 76.3Q78.2 76.3 83.6 78.7Q88.9 81 92 85.6Q95.1 90.3 95.1 97.3V100H83.1V97.3Q83.1 91.8 80 89.4Q76.8 87 71.3 87Q65.8 87 63.1 89.1Q60.5 91.1 60.5 94.7Q60.5 98.3 63.3 100.2Q66 102.2 71.8 103.5L73.9 103.9Q80.8 105.4 85.9 107.7Q91.1 110 93.9 113.8Q96.8 117.5 96.8 123.4Q96.8 129.3 93.8 133.8Q90.8 138.2 85.3 140.8Q79.8 143.3 72.4 143.3ZM101.8 142V77.6H113.9V104.2H137.8V77.6H150V142H137.8V115.2H113.9V142Z" fill="#e8ecf0"/>
+<path d="M36 166 q16 -9 32 0 t32 0 t32 0 t32 0" fill="none" stroke="#2fc4a8" stroke-width="7" stroke-linecap="round"/>
+</svg>"""
 
 
 # ---------------------------------------------------------------- map ---------
@@ -572,6 +590,7 @@ HOME_PAGE = r"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>SkyHarbor</title>
+<link rel="icon" type="image/svg+xml" href="favicon.svg">
 <style>
 :root{--bg:#14181d;--card:#1f252c;--txt:#e8ecf0;--dim:#93a0ad;
 --green:#2fb35a;--red:#d9443a;--link:#7cc4ff}
@@ -581,6 +600,7 @@ font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
 header{padding:14px 16px 4px;display:flex;justify-content:space-between;align-items:baseline;gap:10px;flex-wrap:wrap}
 h1{font-size:20px;margin:0}
 .ver{font-size:13px;color:var(--dim);font-weight:400}
+.logo{width:28px;height:28px;vertical-align:-7px;margin-right:9px}
 #meta{color:var(--dim);font-size:13px}
 h2{font-size:13px;text-transform:uppercase;letter-spacing:1px;color:var(--dim);margin:22px 16px 8px;font-weight:600}
 .grid{padding:0 12px;display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(260px,1fr))}
@@ -603,7 +623,7 @@ a.card.down{opacity:.55}
 footer{padding:22px 16px 20px;color:var(--dim);font-size:12px}
 #err{display:none;margin:12px;padding:12px;border-radius:8px;background:var(--red);color:#fff;font-weight:700}
 </style></head><body>
-<header><h1>SkyHarbor <span class="ver">__VERSION__</span></h1><span id="meta"></span></header>
+<header><h1><img class="logo" src="favicon.svg" alt="">SkyHarbor <span class="ver">__VERSION__</span></h1><span id="meta"></span></header>
 <div id="err">Lost contact with the Pi - retrying...</div>
 <h2>Pages</h2>
 <div class="grid" id="pages"></div>
@@ -646,6 +666,7 @@ PAGE = r"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>SkyHarbor status</title>
+<link rel="icon" type="image/svg+xml" href="favicon.svg">
 <style>
 :root{--bg:#14181d;--card:#1f252c;--txt:#e8ecf0;--dim:#93a0ad;
 --green:#2fb35a;--amber:#e0a020;--red:#d9443a}
@@ -655,6 +676,7 @@ font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
 header{padding:14px 16px 4px;display:flex;justify-content:space-between;align-items:baseline}
 h1{font-size:20px;margin:0}
 .ver{font-size:13px;color:var(--dim);font-weight:400}
+.logo{width:28px;height:28px;vertical-align:-7px;margin-right:9px}
 footer{padding:0 16px 20px;color:var(--dim);font-size:12px}
 #meta{color:var(--dim);font-size:13px}
 .nav{color:#7cc4ff;text-decoration:none;font-size:15px;font-weight:600;margin-right:10px}
@@ -680,7 +702,7 @@ border-top:1px solid #2c343d;font-size:15px}
 #others{padding:0 16px 16px;color:var(--amber)}
 #err{display:none;margin:12px;padding:12px;border-radius:8px;background:var(--red);color:#fff;font-weight:700}
 </style></head><body>
-<header><h1>SkyHarbor <span class="ver">__VERSION__</span></h1><span><a class="nav" href="home">Home</a><a class="nav" href="map">Map</a> <span id="meta"></span></span></header>
+<header><h1><img class="logo" src="favicon.svg" alt="">SkyHarbor <span class="ver">__VERSION__</span></h1><span><a class="nav" href="home">Home</a><a class="nav" href="map">Map</a> <span id="meta"></span></span></header>
 <div id="err">Lost contact with the Pi - retrying...</div>
 <main id="cards"></main>
 <div id="others"></div>
@@ -727,6 +749,7 @@ MAP_PAGE = r"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>SkyHarbor map</title>
+<link rel="icon" type="image/svg+xml" href="favicon.svg">
 <link rel="stylesheet" href="lib/leaflet.css">
 <script src="lib/leaflet.js"></script>
 <style>
@@ -739,6 +762,7 @@ body{display:flex;flex-direction:column}
 header{padding:10px 16px;display:flex;justify-content:space-between;align-items:baseline;gap:10px;flex-wrap:wrap}
 h1{font-size:20px;margin:0}
 .ver{font-size:13px;color:var(--dim);font-weight:400}
+.logo{width:28px;height:28px;vertical-align:-7px;margin-right:9px}
 .nav{color:#7cc4ff;text-decoration:none;font-size:15px;font-weight:600;margin-right:10px}
 #meta{color:var(--dim);font-size:13px}
 #map{flex:1;background:#0e1114}
@@ -760,7 +784,7 @@ color:var(--txt);text-shadow:0 0 3px #000,0 0 3px #000}
 .cachel{color:var(--dim);font-size:12px;padding-top:6px;border-top:1px solid #2c343d;margin-top:4px}
 .leaflet-container a{color:#7cc4ff}
 </style></head><body>
-<header><h1>SkyHarbor <span class="ver">__VERSION__</span></h1>
+<header><h1><img class="logo" src="favicon.svg" alt="">SkyHarbor <span class="ver">__VERSION__</span></h1>
 <span><a class="nav" href="home">Home</a><a class="nav" href="./">Status</a> <span id="meta"></span></span></header>
 <div id="map"></div>
 <div id="err">Lost contact with the Pi - retrying...</div>
@@ -890,6 +914,15 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path.split("?")[0] == "/home":
             body = HOME_PAGE.replace("__VERSION__", VERSION).encode()
             ctype = "text/html; charset=utf-8"
+        elif self.path.split("?")[0] in ("/favicon.svg", "/logo.svg"):
+            body = (ICON_SVG if self.path.startswith("/favicon") else LOGO_SVG).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "image/svg+xml")
+            self.send_header("Cache-Control", "max-age=86400")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         elif self.path.startswith("/tiles/"):
             self.send_tile()
             return
