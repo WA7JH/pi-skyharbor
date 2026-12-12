@@ -2,6 +2,11 @@
 
 All notable changes to Pi SkyHarbor Feeder (formerly pi-sdr-feeder). Newest first.
 
+## 1.7.0 — 2026-12-12
+
+- One SkyHarbor header on every page: the logo, name and version, then **Home · Status · Map** (the current page underlined) and the Pi's name and time. It wraps neatly on a phone.
+- **SkyAware, Flightradar24 and AIS-catcher pages now open inside SkyHarbor**, under the same header, from the home page's cards (`http://PI:8095/view/skyaware`, `/view/skyaware978`, `/view/fr24`, `/view/ais`). The header names the page and has an "Open on its own" link. Those programs' own files aren't changed, so their updates can't undo this.
+
 ## 1.6.0 — 2026-12-12
 
 - **SkyHarbor logo:** the "SH" monogram with a plane overhead and a wave beneath. It's the browser-tab icon and sits beside the name on the status page, map and home page, and heads the README.

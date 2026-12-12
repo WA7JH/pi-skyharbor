@@ -104,6 +104,8 @@ Feeding usually gets you perks such as a free FlightAware Enterprise account and
 | Ship data for OpenCPN etc. (NMEA over TCP) | `PI` port `10110` |
 | Aircraft data for other apps (BaseStation/SBS over TCP) | `PI` port `30003` |
 
+Every SkyHarbor page has the same header bar with **Home · Status · Map**. From the home page, SkyAware, Flightradar24 and AIS-catcher open inside SkyHarbor under that bar (at `http://PI:8095/view/...`); the bar's **Open on its own** link shows them without it.
+
 ### The SkyHarbor status page
 
 Bookmark it on your phone before you go up on the roof.
