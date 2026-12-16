@@ -3,13 +3,15 @@
 
 Part of Pi SkyHarbor Feeder: https://github.com/WA7JH/pi-skyharbor-feeder
 
-Open http://<pi-address>:8095 on a phone. Refreshes every 2 seconds.
-The combined aircraft and ship map is at http://<pi-address>:8095/map,
-and the home page listing every local page is at http://<pi-address>:8095/home.
-Uses only the Python standard library.
+http://<pi-address>:8095/ is the SkyHarbor map (aircraft and ships together), and
+http://<pi-address>:8095/status shows each radio, every local page and your networks,
+with Restart buttons. Uses only the Python standard library.
+
+Run as root once:  python3 sdr_status.py --setup   (sets up the Restart buttons)
 """
 import collections
 import glob
+import html
 import json
 import os
 import socket
@@ -21,7 +23,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = 8095
-VERSION = "1.6.0"
+VERSION = "1.8.0"
 
 # One entry per dongle, matched by the serial number written to its EEPROM.
 # The installer writes /opt/sdr-status/dongles.json; these are the defaults.
@@ -169,7 +171,8 @@ def status():
     known = {d["serial"] for d in DONGLES}
     others = [{"serial": k or "(none)", **v} for k, v in usb.items() if k not in known]
     return {"host": socket.gethostname(), "time": time.strftime("%H:%M:%S"), "version": VERSION,
-            "dongles": cards, "others": others}
+            "dongles": cards, "others": others,
+            "can_restart": restart_ready(), "restartable": restart_labels()}
 
 
 # ---------------------------------------------------------------- logo --------
@@ -317,8 +320,7 @@ def map_page():
         centre, centred = "[%f, %f], 9" % (st["lat"], st["lon"]), "true"
     else:
         centre, centred = "[20, 0], 2", "false"
-    return (MAP_PAGE.replace("__VERSION__", VERSION)
-            .replace("__CENTER__", centre).replace("__CENTRED__", centred))
+    return page(MAP_PAGE, "map", __CENTER__=centre, __CENTRED__=centred)
 
 
 def map_data():
@@ -457,15 +459,233 @@ def cache_info():
                 "mb": round(_cache["bytes"] / 1048576, 1), "max_mb": CACHE_MAX_MB}
 
 
+# ---------------------------------------------------------------- header bar ---
+# One bar on every page: logo, Map · Status · Pages, a button per radio, Pi name and time.
+BAR_CSS = """
+[hidden]{display:none!important}
+.bar{display:flex;align-items:center;gap:8px 20px;flex-wrap:wrap;padding:10px 16px;
+border-bottom:1px solid #262e37;background:#14181d;position:relative;z-index:1100}
+.brand{display:flex;align-items:center;gap:9px;color:#e8ecf0;text-decoration:none;font-size:20px;font-weight:700}
+.brand img{width:28px;height:28px}
+.brand .ver{font-size:13px;color:#93a0ad;font-weight:400}
+.navs{display:flex;align-items:center;gap:18px}
+.nav{color:#7cc4ff;text-decoration:none;font:600 15px system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+background:none;border:0;border-bottom:2px solid transparent;padding:2px 0;cursor:pointer}
+.nav.cur{color:#e8ecf0;border-bottom-color:#2fc4a8}
+.pg{position:relative}
+.pgmenu{display:block;position:absolute;left:0;top:calc(100% + 8px);min-width:260px;background:#1f252c;
+border:1px solid #2c343d;border-radius:10px;padding:6px 0;box-shadow:0 10px 30px rgba(0,0,0,.45);z-index:1200}
+.pgmenu a{display:flex;align-items:center;gap:10px;padding:10px 14px;color:#e8ecf0;text-decoration:none;font-size:15px;white-space:nowrap}
+.pgmenu a:hover,.pgmenu a.sel{background:#283038}
+.pgmenu a.ext{color:#7cc4ff;font-size:14px;border-top:1px solid #2c343d;margin-top:6px}
+.pgdot{width:8px;height:8px;border-radius:50%;background:#2fb35a;flex:none}
+.pgdot.down{background:#d9443a}
+.pgerr{display:block;padding:10px 14px;color:#93a0ad;font-size:14px}
+.chips{display:flex;gap:6px;flex-wrap:wrap;margin-left:auto}
+.chip{display:inline-flex;align-items:center;gap:6px;height:28px;padding:0 10px;border-radius:14px;background:#1f252c;
+border:1px solid #3a4654;color:#e8ecf0;font-size:12px;font-weight:700;text-decoration:none;white-space:nowrap}
+.chip i{width:8px;height:8px;border-radius:50%;background:#93a0ad}
+.chip span{color:#93a0ad;font-weight:400}
+.chip.green{border-color:#2fb35a}.chip.green i{background:#2fb35a}
+.chip.amber{border-color:#e0a020}.chip.amber i{background:#e0a020}
+.chip.red{border-color:#d9443a}.chip.red i{background:#d9443a}
+#meta{color:#93a0ad;font-size:13px}
+@media(max-width:600px){.chips{margin-left:0}}
+"""
+
+BAR_JS = r"""<script>
+(function(){
+const V = window.SH_VIEW || null;
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const SHORT = {'dump1090-fa':'1090', 'dump978-fa':'978', 'ais-catcher':'AIS'};
+const rate = n => n >= 1000 ? (n / 1000).toFixed(1) + 'k/min' : n + '/min';
+window.shBar = function(j) {
+  const m = document.getElementById('meta'); if (m) m.textContent = j.host + ' · ' + j.time;
+  document.getElementById('chips').innerHTML = j.dongles.map(d =>
+    `<a class="chip ${esc(d.state)}" href="/status#r-${esc(d.serial)}" title="${esc(d.name + ' · ' + d.band + ': ' + d.label)}"><i></i>${esc(SHORT[d.service] || d.name)}<span>${d.state === 'red' ? 'unplugged' : d.state === 'amber' ? 'quiet' : rate(d.per_min)}</span></a>`).join('');
+};
+async function poll() {
+  try { const r = await fetch('/status.json', {cache:'no-store'}); window.shBar(await r.json()); } catch (e) {}
+}
+if (!window.SH_OWN_STATUS) { poll(); setInterval(poll, 5000); }
+const btn = document.getElementById('pgbtn'), menu = document.getElementById('pgmenu');
+let loaded = false;
+async function fill() {
+  try {
+    const j = await (await fetch('/home.json', {cache:'no-store'})).json();
+    menu.innerHTML = j.pages.filter(p => p.wrap).map(p =>
+      `<a role="menuitem" href="/view/${esc(p.id)}"${V && V.id === p.id ? ' class="sel" aria-current="page"' : ''}><i class="pgdot${p.up ? '' : ' down'}"></i>${esc(p.title)}</a>`).join('')
+      + (V ? `<a role="menuitem" class="ext" href="${esc(V.url)}" target="_blank" rel="noopener">Open this page on its own &#8599;</a>` : '');
+    loaded = true;
+  } catch (e) { menu.innerHTML = '<span class="pgerr">Could not load the list of pages</span>'; }
+}
+function show(open) { menu.hidden = !open; btn.setAttribute('aria-expanded', open); if (open && !loaded) fill(); }
+btn.addEventListener('click', e => { e.stopPropagation(); show(menu.hidden); });
+document.addEventListener('click', e => { if (!menu.hidden && !menu.contains(e.target)) show(false); });
+document.addEventListener('keydown', e => { if (e.key === 'Escape') show(false); });
+})();
+</script>"""
+
+
+def bar(cur, view_title=None):
+    def link(href, label, key):
+        extra = ' cur" aria-current="page' if cur == key else ''
+        return '<a class="nav%s" href="%s">%s</a>' % (extra, href, label)
+    pages = (html.escape(view_title) if view_title else "Pages") + " &#9662;"
+    return ('<header class="bar"><a class="brand" href="/"><img src="/favicon.svg" alt="">SkyHarbor '
+            '<span class="ver">%s</span></a><nav class="navs" aria-label="SkyHarbor">' % VERSION
+            + link("/", "Map", "map") + link("/status", "Status", "status")
+            + '<span class="pg"><button type="button" class="nav%s" id="pgbtn" aria-haspopup="true" '
+              'aria-expanded="false">%s</button><span class="pgmenu" id="pgmenu" role="menu" hidden></span>'
+              '</span></nav><span class="chips" id="chips" aria-label="Radios"></span><span id="meta"></span>'
+              '</header>' % (" cur" if view_title else "", pages))
+
+
+def page(template, cur, view_title=None, **extra):
+    out = (template.replace("__BAR_CSS__", BAR_CSS).replace("__BAR__", bar(cur, view_title))
+           .replace("__BAR_JS__", BAR_JS).replace("__VERSION__", VERSION))
+    for k, v in extra.items():
+        out = out.replace(k, v)
+    return out
+
+
+# ---------------------------------------------------------------- restart ------
+# Restart buttons. The page runs as an unprivileged user, so it can't restart anything
+# itself: it drops a file named after the service into RESTART_DIR, and a small root
+# service (skyharbor-restart, set up by --setup) restarts only the services listed here.
+RESTARTABLE = {
+    "dump1090-fa": (["dump1090-fa"], "dump1090-fa, the 1090 MHz decoder"),
+    "dump978-fa": (["dump978-fa"], "dump978-fa, the 978 MHz UAT decoder"),
+    "ais-catcher": (["ais-catcher"], "AIS-catcher (ships, and its sharing to aiscatcher.org, AIShub and aprs.fi)"),
+    "fr24feed": (["fr24feed"], "the Flightradar24 feeder (fr24feed)"),
+    "piaware": (["piaware"], "the FlightAware feeder (piaware)"),
+    "adsbexchange": (["adsbexchange-feed", "adsbexchange-mlat"], "the ADS-B Exchange feeder"),
+}
+RUN_DIR = os.environ.get("RUNTIME_DIRECTORY", "/run/sdr-status").split(":")[0]
+RESTART_DIR = os.path.join(RUN_DIR, "restart")
+HELPER_PATH_UNIT = "/etc/systemd/system/skyharbor-restart.path"
+RESTART_GAP = 30          # seconds between restarts of the same service
+_last_restart = {}
+
+
+def restart_ready():
+    return os.path.exists(HELPER_PATH_UNIT) and os.path.isdir(RESTART_DIR) and os.access(RESTART_DIR, os.W_OK)
+
+
+def restart_labels():
+    return {k: v[1] for k, v in RESTARTABLE.items()} if restart_ready() else {}
+
+
+def request_restart(key):
+    """Returns (http status, message)."""
+    if key not in RESTARTABLE:
+        return 400, "Unknown service"
+    if not restart_ready():
+        return 503, "Restart buttons aren't set up on this Pi yet"
+    now = time.time()
+    with lock:
+        wait = RESTART_GAP - (now - _last_restart.get(key, 0))
+        if wait > 0:
+            return 429, "Restarted moments ago; try again in %d s" % (wait + 1)
+        _last_restart[key] = now
+    try:
+        open(os.path.join(RESTART_DIR, key), "w").close()
+    except OSError:
+        return 503, "Couldn't pass the request on"
+    return 200, "Restart requested"
+
+
+def restart_helper():
+    """Runs as root from skyharbor-restart.service: restarts each requested service."""
+    try:
+        fd = os.open(os.path.join("/run/sdr-status", "restart"), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return
+    try:
+        names = os.listdir(fd)
+        for n in names:
+            try:
+                os.unlink(n, dir_fd=fd)
+            except OSError:
+                pass
+    finally:
+        os.close(fd)
+    for n in sorted(set(names)):
+        if n not in RESTARTABLE:
+            print("ignored request for %r" % n)
+            continue
+        for unit in RESTARTABLE[n][0]:
+            r = subprocess.run(["systemctl", "restart", unit + ".service"], capture_output=True, text=True, timeout=120)
+            print("restart %s: %s" % (unit, "ok" if r.returncode == 0 else (r.stderr.strip() or "failed")))
+
+
+SETUP_FILES = {
+    "/etc/systemd/system/skyharbor-restart.service": """[Unit]
+Description=SkyHarbor restart buttons (restarts only the SkyHarbor feeder services)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/sdr-status/sdr_status.py --restart-helper
+""",
+    HELPER_PATH_UNIT: """[Unit]
+Description=Watch for SkyHarbor restart button presses
+
+[Path]
+DirectoryNotEmpty=/run/sdr-status/restart
+Unit=skyharbor-restart.service
+
+[Install]
+WantedBy=multi-user.target
+""",
+    "/etc/systemd/system/sdr-status.service.d/runtime.conf": """[Service]
+# /run/sdr-status/restart: where the restart buttons leave their requests
+RuntimeDirectory=sdr-status
+RuntimeDirectoryMode=0755
+""",
+}
+
+
+def setup():
+    """sudo python3 sdr_status.py --setup : one-time setup for restart buttons (run by the installer)."""
+    if os.geteuid() != 0:
+        raise SystemExit("Run it as root:  sudo python3 /opt/sdr-status/sdr_status.py --setup")
+    files = dict(SETUP_FILES)
+    try:
+        import grp
+        grp.getgrnam("aiscatcher")
+        files["/etc/systemd/system/sdr-status.service.d/ais-read.conf"] = "[Service]\nSupplementaryGroups=aiscatcher\n"
+    except (ImportError, KeyError):
+        pass
+    for path, text in files.items():
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(text)
+        print("wrote", path)
+    # http://<pi>/ now opens the map: update SkyHarbor's own redirect page if it's there.
+    idx = "/var/www/html/index.html"
+    try:
+        with open(idx) as f:
+            text = f.read()
+        if "SkyHarbor" in text and ":8095/home" in text:
+            with open(idx, "w") as f:
+                f.write(text.replace(":8095/home", ":8095/"))
+            print("updated", idx)
+    except OSError:
+        pass
+    subprocess.run(["systemctl", "daemon-reload"], check=True)
+    subprocess.run(["systemctl", "enable", "--now", "skyharbor-restart.path"], check=True)
+    print("SkyHarbor setup done. Now run:  systemctl restart sdr-status")
+
+
 # ---------------------------------------------------------------- home --------
 # Every page and data port a SkyHarbor Pi can offer. Each is checked live. An item
 # is listed when its software is installed (the "installed" file exists) or when it
 # answers; listed items that don't answer get a red dot.
 PAGES = [
     {"id": "status", "title": "SkyHarbor status", "desc": "Which radio is which, live message counts",
-     "port": 8095, "path": "/", "self": True},
+     "port": 8095, "path": "/status", "self": True},
     {"id": "map", "title": "SkyHarbor map", "desc": "Aircraft (1090 and UAT) and ships on one map",
-     "port": 8095, "path": "/map", "self": True},
+     "port": 8095, "path": "/", "self": True},
     {"id": "skyaware", "title": "SkyAware 1090", "desc": "FlightAware's aircraft map for 1090 MHz",
      "port": 80, "path": "/skyaware/", "installed": "/etc/default/dump1090-fa"},
     {"id": "skyaware978", "title": "SkyAware 978 (UAT)", "desc": "FlightAware's aircraft map for 978 MHz",
@@ -490,18 +710,18 @@ FEEDS = [
      "installed": "/etc/AIS-catcher/config.json"},
 ]
 NETWORKS = [
-    {"title": "FlightAware", "url": "https://www.flightaware.com/adsb/stats/", "proc": "piaware",
+    {"title": "FlightAware", "url": "https://www.flightaware.com/adsb/stats/", "proc": "piaware", "restart": "piaware",
      "installed": "/usr/bin/piaware"},
-    {"title": "ADS-B Exchange", "url": "https://www.adsbexchange.com/myip/", "proc": "feed-adsbx",
+    {"title": "ADS-B Exchange", "url": "https://www.adsbexchange.com/myip/", "proc": "feed-adsbx", "restart": "adsbexchange",
      "installed": "/etc/default/adsbexchange"},
-    {"title": "Flightradar24", "url": "https://www.flightradar24.com/account/data-sharing", "proc": "fr24feed",
+    {"title": "Flightradar24", "url": "https://www.flightradar24.com/account/data-sharing", "proc": "fr24feed", "restart": "fr24feed",
      "installed": "/etc/fr24feed.ini"},
-    {"title": "aiscatcher.org", "url": "https://www.aiscatcher.org/", "proc": "AIS-catcher",
+    {"title": "aiscatcher.org", "url": "https://www.aiscatcher.org/", "proc": "AIS-catcher", "restart": "ais-catcher",
      "installed": "/etc/AIS-catcher/config.json"},
     # Ship networks set up as extra AIS-catcher outputs: listed when its settings mention them.
-    {"title": "AIShub", "url": "https://www.aishub.net/", "proc": "AIS-catcher",
+    {"title": "AIShub", "url": "https://www.aishub.net/", "proc": "AIS-catcher", "restart": "ais-catcher",
      "ais_output": "aishub.net"},
-    {"title": "aprs.fi", "url": "https://aprs.fi/", "proc": "AIS-catcher",
+    {"title": "aprs.fi", "url": "https://aprs.fi/", "proc": "AIS-catcher", "restart": "ais-catcher",
      "ais_output": "aprs.fi"},
 ]
 AIS_CONFIG = "/etc/AIS-catcher/config.json"
@@ -569,7 +789,8 @@ def home_data():
     for p in PAGES:
         up = True if p.get("self") else results.get("p" + p["id"], False)
         if listed(p, up):
-            pages.append({"title": p["title"], "desc": p["desc"], "port": p["port"], "path": p["path"], "up": up})
+            pages.append({"id": p["id"], "title": p["title"], "desc": p["desc"], "port": p["port"],
+                          "path": p["path"], "up": up, "wrap": not p.get("self")})
     feeds = []
     for f in FEEDS:
         up = results.get("f%d" % f["port"], False)
@@ -579,111 +800,30 @@ def home_data():
     for n in NETWORKS:
         up = n["proc"][:15] in procs   # /proc comm names are cut to 15 characters
         if listed(n, up):
-            nets.append({"title": n["title"], "url": n["url"], "up": up})
+            nets.append({"title": n["title"], "url": n["url"], "up": up, "restart": n.get("restart")})
     data = {"host": socket.gethostname(), "time": time.strftime("%H:%M:%S"), "version": VERSION,
             "pages": pages, "feeds": feeds, "networks": nets}
     _home_cache.update(t=now, data=data)
     return data
 
 
-HOME_PAGE = r"""<!DOCTYPE html>
-<html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>SkyHarbor</title>
-<link rel="icon" type="image/svg+xml" href="favicon.svg">
-<style>
-:root{--bg:#14181d;--card:#1f252c;--txt:#e8ecf0;--dim:#93a0ad;
---green:#2fb35a;--red:#d9443a;--link:#7cc4ff}
-*{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--txt);
-font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
-header{padding:14px 16px 4px;display:flex;justify-content:space-between;align-items:baseline;gap:10px;flex-wrap:wrap}
-h1{font-size:20px;margin:0}
-.ver{font-size:13px;color:var(--dim);font-weight:400}
-.logo{width:28px;height:28px;vertical-align:-7px;margin-right:9px}
-#meta{color:var(--dim);font-size:13px}
-h2{font-size:13px;text-transform:uppercase;letter-spacing:1px;color:var(--dim);margin:22px 16px 8px;font-weight:600}
-.grid{padding:0 12px;display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(260px,1fr))}
-a.card{display:block;background:var(--card);border-radius:12px;padding:14px 16px;color:var(--txt);
-text-decoration:none;border:2px solid transparent}
-a.card:hover{border-color:#3a4654}
-a.card.down{opacity:.55}
-.t{font-size:18px;font-weight:700;display:flex;align-items:center;gap:8px}
-.d{color:var(--dim);font-size:14px;margin-top:4px}
-.u{color:var(--link);font-size:13px;margin-top:8px;font-family:ui-monospace,Consolas,monospace;word-break:break-all}
-.dot{width:10px;height:10px;border-radius:50%;background:var(--green);flex:none}
-.down .dot,.dot.down{background:var(--red)}
-.list{margin:0 12px;background:var(--card);border-radius:12px;overflow:hidden}
-.item{display:flex;align-items:center;gap:10px;padding:11px 16px;border-top:1px solid #2c343d;font-size:15px}
-.item:first-child{border-top:none}
-.item .grow{flex:1}
-.item .sub{color:var(--dim);font-size:13px}
-.mono{font-family:ui-monospace,Consolas,monospace;color:var(--link)}
-.item a{color:var(--link);text-decoration:none;font-weight:600}
-footer{padding:22px 16px 20px;color:var(--dim);font-size:12px}
-#err{display:none;margin:12px;padding:12px;border-radius:8px;background:var(--red);color:#fff;font-weight:700}
-</style></head><body>
-<header><h1><img class="logo" src="favicon.svg" alt="">SkyHarbor <span class="ver">__VERSION__</span></h1><span id="meta"></span></header>
-<div id="err">Lost contact with the Pi - retrying...</div>
-<h2>Pages</h2>
-<div class="grid" id="pages"></div>
-<h2 id="feedsh">Data feeds for other apps</h2>
-<div class="list" id="feeds"></div>
-<h2 id="netsh">Your networks</h2>
-<div class="list" id="nets"></div>
-<footer>Pi SkyHarbor Feeder · Imagined by WA7JH · Built by Claude</footer>
-<script>
-const host = location.hostname;
-function esc(s){return String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
-function url(p){return 'http://' + host + (p.port === 80 ? '' : ':' + p.port) + p.path}
-function render(j){
- document.getElementById('meta').textContent = j.host + ' · ' + j.time;
- document.getElementById('pages').innerHTML = j.pages.map(p => `<a class="card${p.up?'':' down'}" href="${esc(url(p))}">
-   <div class="t"><span class="dot"></span>${esc(p.title)}</div>
-   <div class="d">${esc(p.desc)}${p.up?'':' · not responding'}</div>
-   <div class="u">${esc(url(p).replace('http://',''))}</div></a>`).join('');
- document.getElementById('feedsh').style.display = j.feeds.length ? '' : 'none';
- document.getElementById('feeds').style.display = j.feeds.length ? '' : 'none';
- document.getElementById('feeds').innerHTML = j.feeds.map(f => `<div class="item"><span class="dot${f.up?'':' down'}"></span>
-   <div class="grow">${esc(f.title)}<div class="sub">${esc(f.use)}${f.up?'':' · not responding'}</div></div>
-   <span class="mono">${esc(host)}:${f.port}</span></div>`).join('');
- document.getElementById('netsh').style.display = j.networks.length ? '' : 'none';
- document.getElementById('nets').style.display = j.networks.length ? '' : 'none';
- document.getElementById('nets').innerHTML = j.networks.map(n => `<div class="item"><span class="dot${n.up?'':' down'}"></span>
-   <div class="grow">${esc(n.title)}<div class="sub">${n.up?'feeder running':'feeder not running'}</div></div>
-   <a href="${esc(n.url)}" target="_blank" rel="noopener">Stats &rarr;</a></div>`).join('');
-}
-async function tick(){
- try{const r=await fetch('home.json',{cache:'no-store'});
-  render(await r.json());document.getElementById('err').style.display='none'}
- catch(e){document.getElementById('err').style.display='block'}
-}
-tick();setInterval(tick,10000);
-</script></body></html>"""
-
-
-PAGE = r"""<!DOCTYPE html>
+STATUS_PAGE = r"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>SkyHarbor status</title>
-<link rel="icon" type="image/svg+xml" href="favicon.svg">
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <style>
-:root{--bg:#14181d;--card:#1f252c;--txt:#e8ecf0;--dim:#93a0ad;
+:root{--bg:#14181d;--card:#1f252c;--txt:#e8ecf0;--dim:#93a0ad;--link:#7cc4ff;
 --green:#2fb35a;--amber:#e0a020;--red:#d9443a}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--txt);
 font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
-header{padding:14px 16px 4px;display:flex;justify-content:space-between;align-items:baseline}
-h1{font-size:20px;margin:0}
-.ver{font-size:13px;color:var(--dim);font-weight:400}
-.logo{width:28px;height:28px;vertical-align:-7px;margin-right:9px}
-footer{padding:0 16px 20px;color:var(--dim);font-size:12px}
-#meta{color:var(--dim);font-size:13px}
-.nav{color:#7cc4ff;text-decoration:none;font-size:15px;font-weight:600;margin-right:10px}
-main{padding:8px 12px 24px;display:grid;gap:12px;
-grid-template-columns:repeat(auto-fit,minmax(300px,1fr))}
-.card{background:var(--card);border-radius:12px;overflow:hidden;border:2px solid transparent}
+__BAR_CSS__
+h2{font-size:13px;text-transform:uppercase;letter-spacing:1px;color:var(--dim);margin:22px 16px 8px;font-weight:600}
+#cards{padding:0 12px;display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(300px,1fr))}
+.card{background:var(--card);border-radius:12px;overflow:hidden;border:2px solid transparent;scroll-margin-top:12px}
 .card.green{border-color:var(--green)}.card.amber{border-color:var(--amber)}.card.red{border-color:var(--red)}
+.card:target{box-shadow:0 0 0 3px #7cc4ff}
 .state{padding:14px 16px;font-size:24px;font-weight:700;letter-spacing:.5px}
 .green .state{background:var(--green);color:#06210f}
 .amber .state{background:var(--amber);color:#2a1d00}
@@ -693,34 +833,82 @@ grid-template-columns:repeat(auto-fit,minmax(300px,1fr))}
 .band{color:var(--dim);font-size:14px;margin-bottom:10px}
 .big{font-size:40px;font-weight:700;line-height:1.1;font-variant-numeric:tabular-nums}
 .unit{font-size:15px;color:var(--dim);font-weight:400}
-.row{display:flex;justify-content:space-between;padding:6px 0;
-border-top:1px solid #2c343d;font-size:15px}
+.row{display:flex;justify-content:space-between;padding:6px 0;border-top:1px solid #2c343d;font-size:15px}
 .row span:first-child{color:var(--dim)}
 .mono{font-family:ui-monospace,Consolas,monospace}
+.acts{display:flex;align-items:center;gap:12px;padding-top:12px;border-top:1px solid #2c343d}
+.rs{background:#283038;color:var(--txt);border:1px solid #3a4654;border-radius:8px;padding:0 16px;min-height:40px;
+font:600 14px system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;cursor:pointer}
+.rs:hover{border-color:var(--link)}
+.rs:disabled{opacity:.5;cursor:default}
+.rsmsg{color:var(--dim);font-size:13px}
 .pulse{animation:p 1s ease-out}
 @keyframes p{from{background:#3a4a3a}to{background:transparent}}
-#others{padding:0 16px 16px;color:var(--amber)}
+#others{padding:10px 16px 0;color:var(--amber)}
+.grid{padding:0 12px;display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(260px,1fr))}
+a.tile{display:block;background:var(--card);border-radius:12px;padding:14px 16px;color:var(--txt);
+text-decoration:none;border:2px solid transparent}
+a.tile:hover{border-color:#3a4654}
+a.tile.down{opacity:.55}
+.t{font-size:18px;font-weight:700;display:flex;align-items:center;gap:8px}
+.d{color:var(--dim);font-size:14px;margin-top:4px}
+.u{color:var(--link);font-size:13px;margin-top:8px;font-family:ui-monospace,Consolas,monospace;word-break:break-all}
+.dot{width:10px;height:10px;border-radius:50%;background:var(--green);flex:none}
+.down .dot,.dot.down{background:var(--red)}
+.list{margin:0 12px;background:var(--card);border-radius:12px;overflow:hidden}
+.item{display:flex;align-items:center;gap:10px 14px;padding:11px 16px;border-top:1px solid #2c343d;font-size:15px;flex-wrap:wrap}
+.item:first-child{border-top:none}
+.item .grow{flex:1;min-width:150px}
+.item .sub{color:var(--dim);font-size:13px}
+.item .rs{min-height:36px;padding:0 12px}
+.mlink{font-family:ui-monospace,Consolas,monospace;color:var(--link)}
+.item a{color:var(--link);text-decoration:none;font-weight:600}
+.help{margin:16px;color:var(--dim);font-size:13px}
+.help code{color:var(--txt)}
+footer{padding:22px 16px 20px;color:var(--dim);font-size:12px}
 #err{display:none;margin:12px;padding:12px;border-radius:8px;background:var(--red);color:#fff;font-weight:700}
 </style></head><body>
-<header><h1><img class="logo" src="favicon.svg" alt="">SkyHarbor <span class="ver">__VERSION__</span></h1><span><a class="nav" href="home">Home</a><a class="nav" href="map">Map</a> <span id="meta"></span></span></header>
+__BAR__
 <div id="err">Lost contact with the Pi - retrying...</div>
+<h2>Radios</h2>
 <main id="cards"></main>
 <div id="others"></div>
+<h2 id="pagesh">Pages on this Pi</h2>
+<div class="grid" id="pages"></div>
+<h2 id="netsh">Your networks</h2>
+<div class="list" id="nets"></div>
+<h2 id="feedsh">Data for other apps</h2>
+<div class="list" id="feeds"></div>
+<p class="help" id="rshelp" hidden>Restart buttons need a one-time setup on the Pi. In a terminal run
+<code>sudo python3 /opt/sdr-status/sdr_status.py --setup</code> then <code>sudo systemctl restart sdr-status</code>.</p>
 <footer>Pi SkyHarbor Feeder · Imagined by WA7JH · Built by Claude</footer>
+<script>window.SH_OWN_STATUS = true;</script>
+__BAR_JS__
 <script>
-const prev = {};
-function esc(s){return String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
+const prev = {}, rs = {};
+let S = null, H = null, labels = {}, scrolled = false;
+const host = location.hostname;
+function esc(s){return String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
 function ago(a){if(a===null)return 'never';if(a<60)return a+' s ago';
  if(a<3600)return Math.floor(a/60)+' min ago';return Math.floor(a/3600)+' h ago'}
-function render(j){
- document.getElementById('meta').textContent=j.host+' · '+j.time;
- const m=document.getElementById('cards');
- m.innerHTML=j.dongles.map(d=>{
+function url(p){return 'http://' + host + (p.port === 80 ? '' : ':' + p.port) + p.path}
+function rsButton(svc){
+ if(!svc || !labels[svc]) return '';
+ const st = rs[svc] || {}, busy = st.until && Date.now() < st.until;
+ return `<button type="button" class="rs" data-svc="${esc(svc)}"${busy?' disabled':''}>Restart</button><span class="rsmsg">${esc(st.msg||'')}</span>`;
+}
+function renderStatus(){
+ const j = S; if(!j) return;
+ labels = j.restartable || {};
+ window.shBar(j);
+ document.getElementById('rshelp').hidden = j.can_restart;
+ document.getElementById('cards').innerHTML = j.dongles.map(d=>{
   let extra='';
   if(d.uplinks_per_min!==undefined) extra+=`<div class="row"><span>Ground stations (last min)</span><span>${d.uplinks_per_min} msgs</span></div><div class="row"><span>Aircraft msgs (last min)</span><span>${d.downlinks_per_min} msgs</span></div>`;
   if(d.aircraft!==undefined) extra+=`<div class="row"><span>Aircraft (with position)</span><span>${d.aircraft} (${d.with_pos})</span></div>`;
   const flash = prev[d.serial]!==undefined && d.per_10s>0 && d.last_age!==null && d.last_age<=2 ? ' pulse':'';
-  return `<div class="card ${d.state}">
+  const btn = rsButton(d.service);
+  return `<section class="card ${d.state}" id="r-${esc(d.serial)}">
    <div class="state">${esc(d.label)}</div>
    <div class="body${flash}">
     <div class="title">${esc(d.name)}</div><div class="band">${esc(d.band)}</div>
@@ -731,17 +919,53 @@ function render(j){
     <div class="row"><span>Serial</span><span class="mono">${esc(d.serial)}</span></div>
     <div class="row"><span>USB port</span><span class="mono">${d.usb_port?esc(d.usb_port):'-'}</span></div>
     <div class="row"><span>Service</span><span>${esc(d.service)}: ${esc(d.service_state)}</span></div>
-   </div></div>`}).join('');
+    ${btn ? `<div class="acts">${btn}</div>` : ''}
+   </div></section>`}).join('');
  j.dongles.forEach(d=>prev[d.serial]=d.per_min);
- const o=document.getElementById('others');
- o.innerHTML=j.others.length?'Other SDRs detected: '+j.others.map(x=>`<span class="mono">${esc(x.serial)}</span> on USB ${esc(x.usb_port)}`).join(', '):'';
+ document.getElementById('others').innerHTML = j.others.length ? 'Other SDRs detected: ' + j.others.map(x=>`<span class="mono">${esc(x.serial)}</span> on USB ${esc(x.usb_port)}`).join(', ') : '';
+ if(!scrolled && location.hash){ scrolled = true; const el = document.getElementById(location.hash.slice(1)); if(el) el.scrollIntoView(); }
 }
+function show(id, on){ document.getElementById(id).style.display = on ? '' : 'none'; }
+function renderHome(){
+ const j = H; if(!j) return;
+ const pages = j.pages.filter(p => p.id !== 'status');
+ show('pagesh', pages.length); show('pages', pages.length);
+ document.getElementById('pages').innerHTML = pages.map(p => `<a class="tile${p.up?'':' down'}" href="${esc(p.wrap ? '/view/' + p.id : p.path)}">
+   <div class="t"><span class="dot"></span>${esc(p.title)}</div>
+   <div class="d">${esc(p.desc)}${p.up?'':' · not responding'}</div>
+   <div class="u">${esc((p.wrap ? url(p) : url({port:8095, path:p.path})).replace('http://',''))}</div></a>`).join('');
+ show('netsh', j.networks.length); show('nets', j.networks.length);
+ document.getElementById('nets').innerHTML = j.networks.map(n => `<div class="item"><span class="dot${n.up?'':' down'}"></span>
+   <div class="grow">${esc(n.title)}<div class="sub">${n.up?'feeder running':'feeder not running'}</div></div>
+   ${rsButton(n.restart)}<a href="${esc(n.url)}" target="_blank" rel="noopener">Stats &#8599;</a></div>`).join('');
+ show('feedsh', j.feeds.length); show('feeds', j.feeds.length);
+ document.getElementById('feeds').innerHTML = j.feeds.map(f => `<div class="item"><span class="dot${f.up?'':' down'}"></span>
+   <div class="grow">${esc(f.title)}<div class="sub">${esc(f.use)}${f.up?'':' · not responding'}</div></div>
+   <span class="mlink">${esc(host)}:${f.port}</span></div>`).join('');
+}
+document.addEventListener('click', async e => {
+ const b = e.target.closest('button.rs'); if(!b) return;
+ const svc = b.dataset.svc;
+ if(!confirm('Restart ' + (labels[svc] || svc) + '?\n\nIt stops for a few seconds, then starts again.')) return;
+ rs[svc] = {msg:'Restarting...', until:Date.now() + 30000}; renderStatus(); renderHome();
+ try{
+  const r = await fetch('/restart', {method:'POST', headers:{'Content-Type':'application/json','X-SkyHarbor':'restart'},
+   body:JSON.stringify({service:svc})});
+  const j = await r.json();
+  rs[svc].msg = r.ok ? 'Restart sent at ' + new Date().toLocaleTimeString() : j.message;
+  if(!r.ok) rs[svc].until = 0;
+ }catch(err){ rs[svc] = {msg:'Could not reach the Pi'}; }
+ renderStatus(); renderHome();
+});
 async function tick(){
- try{const r=await fetch('status.json',{cache:'no-store'});
-  render(await r.json());document.getElementById('err').style.display='none'}
+ try{const r=await fetch('/status.json',{cache:'no-store'});
+  S = await r.json(); renderStatus(); document.getElementById('err').style.display='none'}
  catch(e){document.getElementById('err').style.display='block'}
 }
-tick();setInterval(tick,2000);
+async function tickHome(){
+ try{const r=await fetch('/home.json',{cache:'no-store'}); H = await r.json(); renderHome();}catch(e){}
+}
+tick(); setInterval(tick,2000); tickHome(); setInterval(tickHome,10000);
 </script></body></html>"""
 
 
@@ -749,7 +973,7 @@ MAP_PAGE = r"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>SkyHarbor map</title>
-<link rel="icon" type="image/svg+xml" href="favicon.svg">
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <link rel="stylesheet" href="lib/leaflet.css">
 <script src="lib/leaflet.js"></script>
 <style>
@@ -759,12 +983,7 @@ MAP_PAGE = r"""<!DOCTYPE html>
 html,body{height:100%;margin:0;background:var(--bg);color:var(--txt);
 font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
 body{display:flex;flex-direction:column}
-header{padding:10px 16px;display:flex;justify-content:space-between;align-items:baseline;gap:10px;flex-wrap:wrap}
-h1{font-size:20px;margin:0}
-.ver{font-size:13px;color:var(--dim);font-weight:400}
-.logo{width:28px;height:28px;vertical-align:-7px;margin-right:9px}
-.nav{color:#7cc4ff;text-decoration:none;font-size:15px;font-weight:600;margin-right:10px}
-#meta{color:var(--dim);font-size:13px}
+__BAR_CSS__
 #map{flex:1;background:#0e1114}
 .leaflet-tile-pane{filter:invert(1) hue-rotate(180deg) brightness(.85) contrast(.9) saturate(.5)}
 #legend{position:absolute;z-index:1000;right:10px;bottom:24px;background:rgba(31,37,44,.94);
@@ -772,7 +991,7 @@ border-radius:12px;padding:10px 14px;font-size:14px;min-width:190px;box-shadow:0
 #legend label{display:flex;align-items:center;gap:8px;padding:4px 0;cursor:pointer}
 #legend .n{margin-left:auto;font-variant-numeric:tabular-nums;color:var(--dim)}
 .sw{width:12px;height:12px;border-radius:3px;display:inline-block}
-#err{display:none;position:absolute;z-index:1001;left:10px;top:60px;padding:10px;border-radius:8px;background:var(--red);color:#fff;font-weight:700}
+#err{display:none;position:absolute;z-index:1001;left:60px;top:70px;padding:10px;border-radius:8px;background:var(--red);color:#fff;font-weight:700}
 .leaflet-popup-content-wrapper,.leaflet-popup-tip{background:var(--card);color:var(--txt)}
 .leaflet-popup-content{margin:10px 14px;font-size:14px;line-height:1.45}
 .pt{font-size:16px;font-weight:700}.pd{color:var(--dim)}
@@ -784,8 +1003,7 @@ color:var(--txt);text-shadow:0 0 3px #000,0 0 3px #000}
 .cachel{color:var(--dim);font-size:12px;padding-top:6px;border-top:1px solid #2c343d;margin-top:4px}
 .leaflet-container a{color:#7cc4ff}
 </style></head><body>
-<header><h1><img class="logo" src="favicon.svg" alt="">SkyHarbor <span class="ver">__VERSION__</span></h1>
-<span><a class="nav" href="home">Home</a><a class="nav" href="./">Status</a> <span id="meta"></span></span></header>
+__BAR__
 <div id="map"></div>
 <div id="err">Lost contact with the Pi - retrying...</div>
 <div id="legend">
@@ -857,7 +1075,6 @@ function upsert(key, layer, ll, ic, popup) {
 }
 let centred = __CENTRED__, home = null;
 function render(j) {
-  document.getElementById('meta').textContent = j.host + ' · ' + j.time;
   if (j.station && !home) {
     home = L.circleMarker([j.station.lat, j.station.lon], {radius:6, color:'#fff', weight:2, fillColor:'#d9443a', fillOpacity:1})
       .bindPopup('<div class="pt">SkyHarbor station</div>').addTo(map);
@@ -897,7 +1114,44 @@ async function tick() {
   catch(e) { document.getElementById('err').style.display = 'block'; }
 }
 tick(); setInterval(tick, 2000);
-</script></body></html>"""
+</script>
+__BAR_JS__
+</body></html>"""
+
+
+# Other programs' pages (SkyAware, Flightradar24, AIS-catcher) shown inside SkyHarbor,
+# under the same header bar. Their own files are never changed.
+FRAME_PAGE = r"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>__TITLE__ · SkyHarbor</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<style>
+*{box-sizing:border-box}
+html,body{height:100%;margin:0;background:#14181d;color:#e8ecf0;
+font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+body{display:flex;flex-direction:column}
+__BAR_CSS__
+iframe{flex:1;width:100%;border:0;background:#fff}
+</style></head><body>
+__BAR__
+<iframe id="frame" title="__TITLE__"></iframe>
+<script>
+const port = __PORT__, path = "__PATH__";
+const url = 'http://' + location.hostname + (port === 80 ? '' : ':' + port) + path;
+document.getElementById('frame').src = url;
+window.SH_VIEW = {id: "__ID__", url: url};
+</script>
+__BAR_JS__
+</body></html>"""
+
+
+def frame_page(page_id):
+    p = next((x for x in PAGES if x["id"] == page_id and not x.get("self")), None)
+    if not p:
+        return None
+    return page(FRAME_PAGE, "view", p["title"], __TITLE__=html.escape(p["title"]), __PORT__=str(p["port"]),
+                __PATH__=p["path"], __ID__=p["id"])
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -911,8 +1165,15 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path.startswith("/home.json"):
             body = json.dumps(home_data()).encode()
             ctype = "application/json"
-        elif self.path.split("?")[0] == "/home":
-            body = HOME_PAGE.replace("__VERSION__", VERSION).encode()
+        elif self.path.split("?")[0] in ("/home", "/home/"):
+            # The old home page's list is now on the status page.
+            self.send_response(302)
+            self.send_header("Location", "/status")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        elif self.path.split("?")[0].split("#")[0] in ("/status", "/status/"):
+            body = page(STATUS_PAGE, "status").encode()
             ctype = "text/html; charset=utf-8"
         elif self.path.split("?")[0] in ("/favicon.svg", "/logo.svg"):
             body = (ICON_SVG if self.path.startswith("/favicon") else LOGO_SVG).encode()
@@ -938,17 +1199,46 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
-        elif self.path.split("?")[0] == "/map":
-            body = map_page().encode()
+        elif self.path.startswith("/view/"):
+            view = frame_page(self.path.split("?")[0][len("/view/"):].strip("/"))
+            if view is None:
+                self.send_error(404)
+                return
+            body = view.encode()
             ctype = "text/html; charset=utf-8"
-        elif self.path in ("/", "/index.html"):
-            body = PAGE.replace("__VERSION__", VERSION).encode()
+        elif self.path.split("?")[0] in ("/", "/index.html", "/map"):
+            body = map_page().encode()
             ctype = "text/html; charset=utf-8"
         else:
             self.send_error(404)
             return
         self.send_response(200)
         self.send_header("Content-Type", ctype)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        if self.path.split("?")[0] != "/restart":
+            self.send_error(404)
+            return
+        # Only SkyHarbor's own page can ask: other sites can't send this header without the
+        # Pi's permission (which it never gives), and their Origin wouldn't match.
+        origin = self.headers.get("Origin")
+        if self.headers.get("X-SkyHarbor") != "restart" or (
+                origin and origin.split("://", 1)[-1] != self.headers.get("Host", "")):
+            code, msg = 403, "Not allowed"
+        else:
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+                key = json.loads(self.rfile.read(min(n, 1000)) or b"{}").get("service")
+            except (ValueError, AttributeError):
+                key = None
+            code, msg = request_restart(key)
+        body = json.dumps({"ok": code == 200, "message": msg}).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -979,6 +1269,17 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    import sys
+    if "--setup" in sys.argv:
+        setup()
+        sys.exit(0)
+    if "--restart-helper" in sys.argv:
+        restart_helper()
+        sys.exit(0)
+    try:
+        os.makedirs(RESTART_DIR, exist_ok=True)   # only works when systemd gave us /run/sdr-status
+    except OSError:
+        pass
     cache_init()
     for d in DONGLES:
         threading.Thread(target=listen, args=(d,), daemon=True).start()

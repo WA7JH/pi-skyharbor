@@ -1,11 +1,11 @@
 <!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<!-- SkyHarbor: sends http://<pi-address>/ to the SkyHarbor home page on port 8095 -->
+<!-- SkyHarbor: sends http://<pi-address>/ to the SkyHarbor map on port 8095 -->
 <title>SkyHarbor</title>
-<script>location.replace('http://' + location.hostname + ':8095/home');</script>
+<script>location.replace('http://' + location.hostname + ':8095/');</script>
 <style>body{margin:0;background:#14181d;color:#e8ecf0;font-family:system-ui,sans-serif;padding:24px}a{color:#7cc4ff}</style>
 </head><body>
 <p>Opening SkyHarbor... <a id="go" href="#">tap here</a> if nothing happens.</p>
-<script>document.getElementById('go').href = 'http://' + location.hostname + ':8095/home';</script>
+<script>document.getElementById('go').href = 'http://' + location.hostname + ':8095/';</script>
 </body></html>

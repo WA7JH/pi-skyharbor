@@ -91,32 +91,33 @@ Feeding usually gets you perks such as a free FlightAware Enterprise account and
 
 ## Your local pages
 
-**Start at `http://PI/`**, the SkyHarbor home page. It lists every page and data port your Pi offers, with a green or red dot showing whether each one is answering, and links to your stats on each network. Replace `PI` with your Pi's address (shown at the end of the install).
+**Start at `http://PI/`**: it opens the SkyHarbor map. Replace `PI` with your Pi's address (shown at the end of the install).
 
 | Page | Address |
 |---|---|
-| **SkyHarbor home**: links to everything below | `http://PI/` (or `http://PI:8095/home`) |
-| **SkyHarbor status page**: which dongle is which, live message counts | `http://PI:8095` |
-| **SkyHarbor map**: aircraft (1090 and UAT 978) and ships together | `http://PI:8095/map` |
+| **SkyHarbor map**: aircraft (1090 and UAT 978) and ships together | `http://PI/` (or `http://PI:8095`) |
+| **SkyHarbor status**: each radio, every page below, your networks, Restart buttons | `http://PI:8095/status` |
 | Aircraft map (SkyAware) | `http://PI/skyaware/` |
 | Flightradar24 feeder status | `http://PI:8754` |
 | Ship map | `http://PI:8100` |
 | Ship data for OpenCPN etc. (NMEA over TCP) | `PI` port `10110` |
 | Aircraft data for other apps (BaseStation/SBS over TCP) | `PI` port `30003` |
 
-Every SkyHarbor page has the same header bar with **Home · Status · Map**. From the home page, SkyAware, Flightradar24 and AIS-catcher open inside SkyHarbor under that bar (at `http://PI:8095/view/...`); the bar's **Open on its own** link shows them without it.
+Every SkyHarbor page has the same bar across the top: **Map · Status · Pages ▾**, then a small button for each radio (**1090**, **978**, **AIS**) that's green when it's hearing traffic, amber when it's plugged in but quiet, and red when it's unplugged. Tap one to jump to that radio's card. **Pages ▾** opens SkyAware, Flightradar24 and AIS-catcher inside SkyHarbor, under the same bar (at `http://PI:8095/view/...`), and has an **Open this page on its own** link.
 
 ### The SkyHarbor status page
 
-Bookmark it on your phone before you go up on the roof.
+Tap **Status** in the bar, or open `http://PI:8095/status`. Bookmark it on your phone before you go up on the roof. Below the radio cards it lists every page on your Pi, your networks with a link to your stats on each, and the data ports other apps connect to, each with a green or red dot showing whether it's answering.
 
 - **Green (RECEIVING):** plugged in and hearing traffic.
 - **Amber (no signal):** plugged in but hearing nothing. Check the antenna and cable.
 - **Red (UNPLUGGED):** that dongle isn't connected. Unplug a USB cable and its card turns red within 2 seconds, which shows you which stick is which.
 
+**Restart buttons.** Each radio card and each network has a **Restart** button for its program (dump1090-fa, dump978-fa, AIS-catcher, fr24feed, piaware or the ADS-B Exchange feeder). It asks first, and each one can be restarted once every 30 seconds. The page can't do anything else: a small service on the Pi restarts only those programs. Anyone on your home network who can open the page can press them, so don't open port 8095 to the internet. If you installed before version 1.8.0, set the buttons up once with `sudo python3 /opt/sdr-status/sdr_status.py --setup` and then `sudo systemctl restart sdr-status`.
+
 ### The SkyHarbor map
 
-Tap **Map** on the status page, or open `http://PI:8095/map`. One map shows everything your Pi hears, updated every 2 seconds:
+Open `http://PI/`, or tap **Map** in the bar. One map shows everything your Pi hears, updated every 2 seconds:
 
 - **Blue planes:** aircraft on 1090 MHz.
 - **Amber planes marked UAT:** aircraft on 978 MHz.

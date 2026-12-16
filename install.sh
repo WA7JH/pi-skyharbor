@@ -17,7 +17,7 @@
 # =============================================================================
 set -u
 
-SKYHARBOR_VERSION=1.5.1
+SKYHARBOR_VERSION=1.8.0
 
 LOG=/var/log/pi-sdr-feeder.log
 STATE=/etc/pi-sdr-feeder.conf
@@ -383,18 +383,21 @@ if getent group aiscatcher >/dev/null 2>&1; then
   mkdir -p /etc/systemd/system/sdr-status.service.d
   printf '[Service]\nSupplementaryGroups=aiscatcher\n' > /etc/systemd/system/sdr-status.service.d/ais-read.conf
 fi
+# Restart buttons on the status page: a small root service that restarts only the
+# SkyHarbor feeder services when the page asks (see sdr_status.py --setup).
+python3 /opt/sdr-status/sdr_status.py --setup >/dev/null || warn "Restart buttons could not be set up."
 systemctl daemon-reload
 systemctl enable sdr-status >/dev/null 2>&1; systemctl restart sdr-status
-ok "Status page on port 8095."
+ok "SkyHarbor map and status page on port 8095."
 # Home page at http://<pi>/ (lighttpd's web root comes with dump1090-fa). Never overwrite
 # someone else's index.html; only a missing one or an earlier SkyHarbor one.
 if [ -d /var/www/html ]; then
   if [ ! -e /var/www/html/index.html ] || grep -q SkyHarbor /var/www/html/index.html; then
     curl -fsSL -o /var/www/html/index.html \
       https://raw.githubusercontent.com/WA7JH/pi-skyharbor-feeder/main/www/index.html \
-      && ok "Home page at http://<this Pi>/ (lists every local page)."
+      && ok "SkyHarbor map at http://<this Pi>/"
   else
-    warn "/var/www/html/index.html already exists, so it was left alone. SkyHarbor home is on port 8095 at /home."
+    warn "/var/www/html/index.html already exists, so it was left alone. SkyHarbor is on port 8095."
   fi
 fi
 
@@ -405,9 +408,8 @@ SUMMARY=/root/pi-sdr-feeder-summary.txt
 echo "Pi SkyHarbor Feeder $SKYHARBOR_VERSION setup summary  ($(date))"
 echo
 echo "LOCAL PAGES (from any device on your network)"
-echo "  SkyHarbor home:  http://$IP/   (links to everything below)"
-echo "  SDR status:      http://$IP:8095"
-echo "  SkyHarbor map:   http://$IP:8095/map"
+echo "  SkyHarbor map:   http://$IP/   (also http://$IP:8095)"
+echo "  SkyHarbor status: http://$IP:8095/status   (radios, every page, restart buttons)"
 [ "$DO_ADSB" = y ]  && echo "  Aircraft map:    http://$IP/skyaware/"
 [ "$DO_FR24" = y ]  && echo "  Flightradar24:   http://$IP:8754"
 [ "$DO_AIS" = y ]   && echo "  Ship map:        http://$IP:8100"
@@ -443,6 +445,6 @@ echo "Keep this file. It is saved at $SUMMARY"
 } | tee "$SUMMARY"
 echo
 say "Step 7 of 7: reboot"
-echo "  After the reboot, open http://$IP/ for the SkyHarbor home page. On the status page,"
-echo "  each dongle should turn green within a minute."
+echo "  After the reboot, open http://$IP/ for the SkyHarbor map. The radio buttons in its"
+echo "  top bar should turn green within a minute."
 if yesno "Reboot now?" y; then reboot; fi

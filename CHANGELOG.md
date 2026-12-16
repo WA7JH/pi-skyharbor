@@ -2,10 +2,14 @@
 
 All notable changes to Pi SkyHarbor Feeder (formerly pi-sdr-feeder). Newest first.
 
-## 1.7.0 — 2026-12-12
+## 1.8.0 — 2026-12-15
 
-- One SkyHarbor header on every page: the logo, name and version, then **Home · Status · Map** (the current page underlined) and the Pi's name and time. It wraps neatly on a phone.
-- **SkyAware, Flightradar24 and AIS-catcher pages now open inside SkyHarbor**, under the same header, from the home page's cards (`http://PI:8095/view/skyaware`, `/view/skyaware978`, `/view/fr24`, `/view/ais`). The header names the page and has an "Open on its own" link. Those programs' own files aren't changed, so their updates can't undo this.
+- **The map is the home screen.** `http://PI/` (and `http://PI:8095/`) opens the SkyHarbor map.
+- **One header bar on every page**, including SkyAware, Flightradar24 and AIS-catcher: the logo and version, **Map · Status · Pages ▾**, a small button for each radio (1090, 978, AIS) and the Pi's name and time. Each radio button is green (hearing traffic), amber (plugged in, quiet) or red (unplugged) and shows how busy it is; tap one to jump to that radio's card. It wraps neatly on a phone.
+- **Home and Status are one page** at `http://PI:8095/status`: the radio cards, every page on the Pi, your networks with their stats links, and the data ports. The old `/home` address opens it.
+- **Pages ▾** opens SkyAware 1090 and 978, Flightradar24 and AIS-catcher inside SkyHarbor (`http://PI:8095/view/...`), under the same bar. Their own files aren't changed. Inside one, the menu also has "Open this page on its own".
+- **Restart buttons** on each radio card and each network: dump1090-fa, dump978-fa, AIS-catcher (which also covers aiscatcher.org, AIShub and aprs.fi), fr24feed, piaware and the ADS-B Exchange feeder. Each asks first, and each service can be restarted once every 30 seconds. The page can't restart or run anything else: it asks a small root service (`skyharbor-restart`) that only knows those services. Anyone on your home network who can open the page can press them.
+- Existing installs set up the Restart buttons once with `sudo python3 /opt/sdr-status/sdr_status.py --setup`; the installer does this itself. It also points `http://PI/` at the map.
 
 ## 1.6.0 — 2026-12-12
 
