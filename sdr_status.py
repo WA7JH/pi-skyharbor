@@ -25,7 +25,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = 8095
-VERSION = "1.9.0"
+VERSION = "1.9.1"
 
 # One entry per dongle, matched by the serial number written to its EEPROM.
 # The installer writes /opt/sdr-status/dongles.json; these are the defaults.
@@ -567,6 +567,7 @@ RESTARTABLE = {
     "piaware": (["piaware"], "the FlightAware feeder (piaware)"),
     "adsbexchange": (["adsbexchange-feed", "adsbexchange-mlat"], "the ADS-B Exchange feeder"),
     "rbfeeder": (["rbfeeder"], "the AirNav Radar feeder (rbfeeder)"),
+    "sxfeeder": (["sxfeeder"], "the ShipXplorer feeder (sxfeeder)"),
 }
 RUN_DIR = os.environ.get("RUNTIME_DIRECTORY", "/run/sdr-status").split(":")[0]
 RESTART_DIR = os.path.join(RUN_DIR, "restart")
@@ -874,7 +875,7 @@ NETWORKS = [
     {"title": "Flightradar24", "url": "https://www.flightradar24.com/account/data-sharing", "proc": "fr24feed", "restart": "fr24feed",
      "installed": "/etc/fr24feed.ini"},
     {"title": "AirNav Radar", "url": "https://www.airnavradar.com/", "proc": "rbfeeder", "restart": "rbfeeder",
-     "installed": "/usr/bin/rbfeeder"},
+     "installed": "/etc/rbfeeder.ini"},
     {"title": "aiscatcher.org", "url": "https://www.aiscatcher.org/", "proc": "AIS-catcher", "restart": "ais-catcher",
      "installed": "/etc/AIS-catcher/config.json"},
     # Ship networks set up as extra AIS-catcher outputs: listed when its settings mention them.
@@ -882,6 +883,9 @@ NETWORKS = [
      "ais_output": "aishub.net"},
     {"title": "aprs.fi", "url": "https://aprs.fi/", "proc": "AIS-catcher", "restart": "ais-catcher",
      "ais_output": "aprs.fi"},
+    # ShipXplorer's own feeder takes AIS-catcher's ships over a local UDP port and forwards them.
+    {"title": "ShipXplorer", "url": "https://www.shipxplorer.com/", "proc": "sxfeeder", "restart": "sxfeeder",
+     "installed": "/etc/sxfeeder.ini"},
 ]
 AIS_CONFIG = "/etc/AIS-catcher/config.json"
 _home_cache = {"t": 0.0, "data": None}

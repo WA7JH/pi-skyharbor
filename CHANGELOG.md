@@ -2,6 +2,11 @@
 
 All notable changes to Pi SkyHarbor Feeder (formerly pi-sdr-feeder). Newest first.
 
+## 1.9.1 — 2026-12-17
+
+- **ShipXplorer** appears in "Your networks", with a Restart button, when its feeder (sxfeeder) is installed. ShipXplorer is AirNav's ship network; sxfeeder takes AIS-catcher's ships over a local UDP port (34995) and forwards them.
+- AirNav Radar is now detected by its settings file (`/etc/rbfeeder.ini`).
+
 ## 1.9.0 — 2026-12-17
 
 - **Updates from the Status page.** A new Updates section shows your version and the newest one on GitHub, with **Check now** and **Update now** buttons and a "What's new" list. SkyHarbor checks twice a day, and an **Update** badge appears in the bar when a new version is out.
