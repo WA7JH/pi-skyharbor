@@ -2,6 +2,13 @@
 
 All notable changes to Pi SkyHarbor Feeder (formerly pi-sdr-feeder). Newest first.
 
+## 1.9.2 — 2026-12-17
+
+- **Aircraft and ships grouped.** On the Status page, "Pages on this Pi", "Your networks" and "Data for other apps" are each split into **Aircraft** and **Ships**, and so is the bar's **Pages ▾** menu.
+- **Plane Finder:** its local map and statistics page (port 30053) is in Pages, shown inside SkyHarbor, and Plane Finder is in Your networks with a Restart button, when pfclient is installed.
+- **OpenSky Network** is in Your networks, with a Restart button, when its feeder is installed.
+- **Update checks find new versions straight away.** SkyHarbor now asks GitHub for its newest commit and reads the files at that commit, so GitHub's few-minute file cache can't hide a new release.
+
 ## 1.9.1 — 2026-12-17
 
 - **ShipXplorer** appears in "Your networks", with a Restart button, when its feeder (sxfeeder) is installed. ShipXplorer is AirNav's ship network; sxfeeder takes AIS-catcher's ships over a local UDP port (34995) and forwards them.

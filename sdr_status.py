@@ -25,7 +25,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = 8095
-VERSION = "1.9.1"
+VERSION = "1.9.2"
 
 # One entry per dongle, matched by the serial number written to its EEPROM.
 # The installer writes /opt/sdr-status/dongles.json; these are the defaults.
@@ -484,6 +484,7 @@ border:1px solid #2c343d;border-radius:10px;padding:6px 0;box-shadow:0 10px 30px
 .pgdot{width:8px;height:8px;border-radius:50%;background:#2fb35a;flex:none}
 .pgdot.down{background:#d9443a}
 .pgerr{display:block;padding:10px 14px;color:#93a0ad;font-size:14px}
+.pghd{display:block;padding:8px 14px 4px;font-size:11px;font-weight:700;letter-spacing:1px;text-transform:uppercase;color:#93a0ad}
 .chips{display:flex;gap:6px;flex-wrap:wrap;margin-left:auto}
 .chip{display:inline-flex;align-items:center;gap:6px;height:28px;padding:0 10px;border-radius:14px;background:#1f252c;
 border:1px solid #3a4654;color:#e8ecf0;font-size:12px;font-weight:700;text-decoration:none;white-space:nowrap}
@@ -518,8 +519,11 @@ let loaded = false;
 async function fill() {
   try {
     const j = await (await fetch('/home.json', {cache:'no-store'})).json();
-    menu.innerHTML = j.pages.filter(p => p.wrap).map(p =>
-      `<a role="menuitem" href="/view/${esc(p.id)}"${V && V.id === p.id ? ' class="sel" aria-current="page"' : ''}><i class="pgdot${p.up ? '' : ' down'}"></i>${esc(p.title)}</a>`).join('')
+    const item = p => `<a role="menuitem" href="/view/${esc(p.id)}"${V && V.id === p.id ? ' class="sel" aria-current="page"' : ''}><i class="pgdot${p.up ? '' : ' down'}"></i>${esc(p.title)}</a>`;
+    menu.innerHTML = [['air', 'Aircraft'], ['sea', 'Ships'], ['all', 'Other']].map(([k, label]) => {
+        const xs = j.pages.filter(p => p.wrap && (p.kind || 'all') === k);
+        return xs.length ? `<span class="pghd">${label}</span>` + xs.map(item).join('') : '';
+      }).join('')
       + (V ? `<a role="menuitem" class="ext" href="${esc(V.url)}" target="_blank" rel="noopener">Open this page on its own &#8599;</a>` : '');
     loaded = true;
   } catch (e) { menu.innerHTML = '<span class="pgerr">Could not load the list of pages</span>'; }
@@ -568,6 +572,8 @@ RESTARTABLE = {
     "adsbexchange": (["adsbexchange-feed", "adsbexchange-mlat"], "the ADS-B Exchange feeder"),
     "rbfeeder": (["rbfeeder"], "the AirNav Radar feeder (rbfeeder)"),
     "sxfeeder": (["sxfeeder"], "the ShipXplorer feeder (sxfeeder)"),
+    "pfclient": (["pfclient"], "the Plane Finder feeder (pfclient)"),
+    "opensky": (["opensky-feeder"], "the OpenSky Network feeder"),
 }
 RUN_DIR = os.environ.get("RUNTIME_DIRECTORY", "/run/sdr-status").split(":")[0]
 RESTART_DIR = os.path.join(RUN_DIR, "restart")
@@ -705,7 +711,8 @@ def setup():
 # Installing is done by the root helper above: it downloads the new file, checks it,
 # keeps the old one as sdr_status.py.bak, restarts the page and puts the old file back
 # if the new one doesn't come up. Only SkyHarbor's own page is updated, never the feeders.
-UPDATE_SRC = "https://raw.githubusercontent.com/WA7JH/pi-skyharbor-feeder/main/"
+RAW_BASE = "https://raw.githubusercontent.com/WA7JH/pi-skyharbor-feeder/"
+LATEST_COMMIT = "https://api.github.com/repos/WA7JH/pi-skyharbor-feeder/commits/main"
 UPDATE_REQUEST = "skyharbor-update"
 INSTALLED_FILE = "/opt/sdr-status/sdr_status.py"
 CHECK_EVERY = 12 * 3600
@@ -739,18 +746,34 @@ def _fetch_head(url, limit):
         return r.read(limit).decode("utf-8", "replace")
 
 
+def update_src():
+    """Where to read the newest files. Asks GitHub for the newest commit and reads the files
+    at that commit, which GitHub's file cache can't serve stale; falls back to main."""
+    try:
+        req = urllib.request.Request(LATEST_COMMIT, headers={"User-Agent": USER_AGENT,
+                                                             "Accept": "application/vnd.github.sha"})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            sha = r.read(100).decode().strip()
+        if re.fullmatch(r"[0-9a-f]{40}", sha):
+            return RAW_BASE + sha + "/"
+    except (urllib.error.URLError, OSError, ValueError):
+        pass
+    return RAW_BASE + "main/"
+
+
 def update_available():
     return bool(_upd["latest"]) and vtuple(_upd["latest"]) > vtuple(VERSION)
 
 
 def check_updates():
     try:
-        m = re.search(r'^VERSION = "([0-9.]+)"', _fetch_head(UPDATE_SRC + "sdr_status.py", 8192), re.M)
+        src = update_src()
+        m = re.search(r'^VERSION = "([0-9.]+)"', _fetch_head(src + "sdr_status.py", 8192), re.M)
         if not m:
             raise ValueError("no version found")
         latest, notes = m.group(1), ""
         try:
-            sec = re.search(r"^## (\S+)[^\n]*\n(.*?)(?=^## |\Z)", _fetch_head(UPDATE_SRC + "CHANGELOG.md", 20000), re.M | re.S)
+            sec = re.search(r"^## (\S+)[^\n]*\n(.*?)(?=^## |\Z)", _fetch_head(src + "CHANGELOG.md", 20000), re.M | re.S)
             if sec and sec.group(1) == latest:
                 notes = re.sub(r"\*\*|`", "", sec.group(2).strip()).replace("\n- ", "\n• ")
                 notes = re.sub(r"^- ", "• ", notes)[:4000]
@@ -799,7 +822,7 @@ def update_info():
 
 def install_update():
     """Root helper: replace sdr_status.py with the newest from GitHub, roll back if it fails."""
-    req = urllib.request.Request(UPDATE_SRC + "sdr_status.py", headers={"User-Agent": USER_AGENT})
+    req = urllib.request.Request(update_src() + "sdr_status.py", headers={"User-Agent": USER_AGENT})
     with urllib.request.urlopen(req, timeout=60) as r:
         text = r.read(5000000).decode("utf-8")
     m = re.search(r'^VERSION = "([0-9.]+)"', text, re.M)
@@ -841,51 +864,59 @@ def install_update():
 # answers; listed items that don't answer get a red dot.
 PAGES = [
     {"id": "status", "title": "SkyHarbor status", "desc": "Which radio is which, live message counts",
-     "port": 8095, "path": "/status", "self": True},
+     "port": 8095, "path": "/status", "self": True, "kind": "all"},
     {"id": "map", "title": "SkyHarbor map", "desc": "Aircraft (1090 and UAT) and ships on one map",
-     "port": 8095, "path": "/", "self": True},
+     "port": 8095, "path": "/", "self": True, "kind": "all"},
     {"id": "skyaware", "title": "SkyAware 1090", "desc": "FlightAware's aircraft map for 1090 MHz",
-     "port": 80, "path": "/skyaware/", "installed": "/etc/default/dump1090-fa"},
+     "port": 80, "path": "/skyaware/", "installed": "/etc/default/dump1090-fa", "kind": "air"},
     {"id": "skyaware978", "title": "SkyAware 978 (UAT)", "desc": "FlightAware's aircraft map for 978 MHz",
-     "port": 80, "path": "/skyaware978/", "installed": "/etc/default/dump978-fa"},
+     "port": 80, "path": "/skyaware978/", "installed": "/etc/default/dump978-fa", "kind": "air"},
     {"id": "tar1090", "title": "ADS-B Exchange map", "desc": "tar1090 aircraft map",
-     "port": 80, "path": "/adsbx/", "installed": None},
+     "port": 80, "path": "/adsbx/", "installed": None, "kind": "air"},
     {"id": "fr24", "title": "Flightradar24 feeder", "desc": "fr24feed status and settings",
-     "port": 8754, "path": "/", "installed": "/etc/fr24feed.ini"},
+     "port": 8754, "path": "/", "installed": "/etc/fr24feed.ini", "kind": "air"},
+    {"id": "planefinder", "title": "Plane Finder client", "desc": "Plane Finder's live map, statistics and settings",
+     "port": 30053, "path": "/", "installed": "/etc/pfclient-config.json", "kind": "air"},
     {"id": "ais", "title": "AIS-catcher ships", "desc": "Ship map, vessel list and statistics",
-     "port": 8100, "path": "/", "installed": "/etc/AIS-catcher/config.json"},
+     "port": 8100, "path": "/", "installed": "/etc/AIS-catcher/config.json", "kind": "sea"},
 ]
 FEEDS = [
     {"title": "Aircraft, BaseStation / SBS", "port": 30003, "use": "Studio, Virtual Radar Server, PlanePlotter",
-     "installed": "/etc/default/dump1090-fa"},
+     "installed": "/etc/default/dump1090-fa", "kind": "air"},
     {"title": "Aircraft, Beast binary", "port": 30005, "use": "other ADS-B decoders and feeders",
-     "installed": "/etc/default/dump1090-fa"},
+     "installed": "/etc/default/dump1090-fa", "kind": "air"},
     {"title": "UAT 978, raw", "port": 30978, "use": "FR24 UAT feeder, ADS-B Exchange",
-     "installed": "/etc/default/dump978-fa"},
+     "installed": "/etc/default/dump978-fa", "kind": "air"},
     {"title": "UAT 978, JSON", "port": 30979, "use": "apps that read dump978 JSON",
-     "installed": "/etc/default/dump978-fa"},
+     "installed": "/etc/default/dump978-fa", "kind": "air"},
     {"title": "Ships, NMEA", "port": 10110, "use": "Studio, OpenCPN, other chart plotters",
-     "installed": "/etc/AIS-catcher/config.json"},
+     "installed": "/etc/AIS-catcher/config.json", "kind": "sea"},
 ]
 NETWORKS = [
+    # Aircraft networks
     {"title": "FlightAware", "url": "https://www.flightaware.com/adsb/stats/", "proc": "piaware", "restart": "piaware",
-     "installed": "/usr/bin/piaware"},
-    {"title": "ADS-B Exchange", "url": "https://www.adsbexchange.com/myip/", "proc": "feed-adsbx", "restart": "adsbexchange",
-     "installed": "/etc/default/adsbexchange"},
+     "installed": "/usr/bin/piaware", "kind": "air"},
     {"title": "Flightradar24", "url": "https://www.flightradar24.com/account/data-sharing", "proc": "fr24feed", "restart": "fr24feed",
-     "installed": "/etc/fr24feed.ini"},
+     "installed": "/etc/fr24feed.ini", "kind": "air"},
+    {"title": "ADS-B Exchange", "url": "https://www.adsbexchange.com/myip/", "proc": "feed-adsbx", "restart": "adsbexchange",
+     "installed": "/etc/default/adsbexchange", "kind": "air"},
     {"title": "AirNav Radar", "url": "https://www.airnavradar.com/", "proc": "rbfeeder", "restart": "rbfeeder",
-     "installed": "/etc/rbfeeder.ini"},
+     "installed": "/etc/rbfeeder.ini", "kind": "air"},
+    {"title": "Plane Finder", "url": "https://planefinder.net/account/receivers", "proc": "pfclient", "restart": "pfclient",
+     "installed": "/etc/pfclient-config.json", "kind": "air"},
+    {"title": "OpenSky Network", "url": "https://opensky-network.org/", "proc": "openskyd-dump1090", "restart": "opensky",
+     "installed": "/lib/systemd/system/opensky-feeder.service", "kind": "air"},
+    # Ship networks
     {"title": "aiscatcher.org", "url": "https://www.aiscatcher.org/", "proc": "AIS-catcher", "restart": "ais-catcher",
-     "installed": "/etc/AIS-catcher/config.json"},
-    # Ship networks set up as extra AIS-catcher outputs: listed when its settings mention them.
+     "installed": "/etc/AIS-catcher/config.json", "kind": "sea"},
+    # Set up as extra AIS-catcher outputs: listed when its settings mention them.
     {"title": "AIShub", "url": "https://www.aishub.net/", "proc": "AIS-catcher", "restart": "ais-catcher",
-     "ais_output": "aishub.net"},
+     "ais_output": "aishub.net", "kind": "sea"},
     {"title": "aprs.fi", "url": "https://aprs.fi/", "proc": "AIS-catcher", "restart": "ais-catcher",
-     "ais_output": "aprs.fi"},
+     "ais_output": "aprs.fi", "kind": "sea"},
     # ShipXplorer's own feeder takes AIS-catcher's ships over a local UDP port and forwards them.
     {"title": "ShipXplorer", "url": "https://www.shipxplorer.com/", "proc": "sxfeeder", "restart": "sxfeeder",
-     "installed": "/etc/sxfeeder.ini"},
+     "installed": "/etc/sxfeeder.ini", "kind": "sea"},
 ]
 AIS_CONFIG = "/etc/AIS-catcher/config.json"
 _home_cache = {"t": 0.0, "data": None}
@@ -953,17 +984,18 @@ def home_data():
         up = True if p.get("self") else results.get("p" + p["id"], False)
         if listed(p, up):
             pages.append({"id": p["id"], "title": p["title"], "desc": p["desc"], "port": p["port"],
-                          "path": p["path"], "up": up, "wrap": not p.get("self")})
+                          "path": p["path"], "up": up, "wrap": not p.get("self"), "kind": p.get("kind", "all")})
     feeds = []
     for f in FEEDS:
         up = results.get("f%d" % f["port"], False)
         if listed(f, up):
-            feeds.append({"title": f["title"], "port": f["port"], "use": f["use"], "up": up})
+            feeds.append({"title": f["title"], "port": f["port"], "use": f["use"], "up": up, "kind": f.get("kind", "all")})
     nets = []
     for n in NETWORKS:
         up = n["proc"][:15] in procs   # /proc comm names are cut to 15 characters
         if listed(n, up):
-            nets.append({"title": n["title"], "url": n["url"], "up": up, "restart": n.get("restart")})
+            nets.append({"title": n["title"], "url": n["url"], "up": up, "restart": n.get("restart"),
+                         "kind": n.get("kind", "all")})
     data = {"host": socket.gethostname(), "time": time.strftime("%H:%M:%S"), "version": VERSION,
             "pages": pages, "feeds": feeds, "networks": nets}
     _home_cache.update(t=now, data=data)
@@ -1034,6 +1066,8 @@ a.tile.down{opacity:.55}
 details.item{display:block}
 details.item summary{cursor:pointer;color:var(--link);font-weight:600}
 .notes-text{white-space:pre-wrap;color:var(--txt);font-size:14px;line-height:1.5;margin-top:8px}
+.grp{font-size:15px;font-weight:700;color:var(--txt);margin:14px 16px 8px}
+.grp:first-child{margin-top:4px}
 .help{margin:16px;color:var(--dim);font-size:13px}
 .help code{color:var(--txt)}
 footer{padding:22px 16px 20px;color:var(--dim);font-size:12px}
@@ -1045,11 +1079,11 @@ __BAR__
 <main id="cards"></main>
 <div id="others"></div>
 <h2 id="pagesh">Pages on this Pi</h2>
-<div class="grid" id="pages"></div>
+<div id="pages"></div>
 <h2 id="netsh">Your networks</h2>
-<div class="list" id="nets"></div>
+<div id="nets"></div>
 <h2 id="feedsh">Data for other apps</h2>
-<div class="list" id="feeds"></div>
+<div id="feeds"></div>
 <h2 id="updates">Updates</h2>
 <div class="list" id="upd"></div>
 <p class="help" id="rshelp" hidden>The Restart and Update buttons need a one-time setup on the Pi. In a terminal run
@@ -1099,22 +1133,27 @@ function renderStatus(){
  if(!scrolled && location.hash){ scrolled = true; const el = document.getElementById(location.hash.slice(1)); if(el) el.scrollIntoView(); }
 }
 function show(id, on){ document.getElementById(id).style.display = on ? '' : 'none'; }
+const GROUPS = [['all', 'SkyHarbor'], ['air', 'Aircraft'], ['sea', 'Ships']];
+function grouped(items, wrapClass, one){
+ return GROUPS.map(([k, label]) => [label, items.filter(x => (x.kind || 'all') === k)]).filter(g => g[1].length)
+  .map(([label, xs]) => `<h3 class="grp">${label}</h3><div class="${wrapClass}">${xs.map(one).join('')}</div>`).join('');
+}
 function renderHome(){
  const j = H; if(!j) return;
  const pages = j.pages.filter(p => p.id !== 'status');
  show('pagesh', pages.length); show('pages', pages.length);
- document.getElementById('pages').innerHTML = pages.map(p => `<a class="tile${p.up?'':' down'}" href="${esc(p.wrap ? '/view/' + p.id : p.path)}">
+ document.getElementById('pages').innerHTML = grouped(pages, 'grid', p => `<a class="tile${p.up?'':' down'}" href="${esc(p.wrap ? '/view/' + p.id : p.path)}">
    <div class="t"><span class="dot"></span>${esc(p.title)}</div>
    <div class="d">${esc(p.desc)}${p.up?'':' · not responding'}</div>
-   <div class="u">${esc((p.wrap ? url(p) : url({port:8095, path:p.path})).replace('http://',''))}</div></a>`).join('');
+   <div class="u">${esc((p.wrap ? url(p) : url({port:8095, path:p.path})).replace('http://',''))}</div></a>`);
  show('netsh', j.networks.length); show('nets', j.networks.length);
- document.getElementById('nets').innerHTML = j.networks.map(n => `<div class="item"><span class="dot${n.up?'':' down'}"></span>
+ document.getElementById('nets').innerHTML = grouped(j.networks, 'list', n => `<div class="item"><span class="dot${n.up?'':' down'}"></span>
    <div class="grow">${esc(n.title)}<div class="sub">${n.up?'feeder running':'feeder not running'}</div></div>
-   ${rsButton(n.restart)}<a href="${esc(n.url)}" target="_blank" rel="noopener">Stats &#8599;</a></div>`).join('');
+   ${rsButton(n.restart)}<a href="${esc(n.url)}" target="_blank" rel="noopener">Stats &#8599;</a></div>`);
  show('feedsh', j.feeds.length); show('feeds', j.feeds.length);
- document.getElementById('feeds').innerHTML = j.feeds.map(f => `<div class="item"><span class="dot${f.up?'':' down'}"></span>
+ document.getElementById('feeds').innerHTML = grouped(j.feeds, 'list', f => `<div class="item"><span class="dot${f.up?'':' down'}"></span>
    <div class="grow">${esc(f.title)}<div class="sub">${esc(f.use)}${f.up?'':' · not responding'}</div></div>
-   <span class="mlink">${esc(host)}:${f.port}</span></div>`).join('');
+   <span class="mlink">${esc(host)}:${f.port}</span></div>`);
 }
 document.addEventListener('click', async e => {
  const b = e.target.closest('button.rs[data-svc]'); if(!b) return;
