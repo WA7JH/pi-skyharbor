@@ -2,6 +2,15 @@
 
 All notable changes to Pi SkyHarbor Feeder (formerly pi-sdr-feeder). Newest first.
 
+## 1.9.0 — 2026-12-17
+
+- **Updates from the Status page.** A new Updates section shows your version and the newest one on GitHub, with **Check now** and **Update now** buttons and a "What's new" list. SkyHarbor checks twice a day, and an **Update** badge appears in the bar when a new version is out.
+- **Install updates automatically** (off until you turn it on): SkyHarbor installs new versions by itself. Updates only replace SkyHarbor's own program, never FlightAware, Flightradar24 or the other feeders. The old version is kept, and put back automatically if the new one doesn't start.
+- **AirNav Radar** appears in "Your networks", with a Restart button, when its feeder (rbfeeder) is installed.
+- The one-time setup now also stops Linux's TV-tuner driver from grabbing the radios at boot (takes effect after the next reboot).
+- Updating from 1.8.0: run the update command once by hand (below); after that the page can update itself.
+  `curl -fsSL -o /opt/sdr-status/sdr_status.py https://raw.githubusercontent.com/WA7JH/pi-skyharbor-feeder/main/sdr_status.py && python3 /opt/sdr-status/sdr_status.py --setup && systemctl restart sdr-status` (as root)
+
 ## 1.8.0 — 2026-12-15
 
 - **The map is the home screen.** `http://PI/` (and `http://PI:8095/`) opens the SkyHarbor map.

@@ -14,6 +14,8 @@ import glob
 import html
 import json
 import os
+import re
+import shutil
 import socket
 import subprocess
 import threading
@@ -23,7 +25,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = 8095
-VERSION = "1.8.0"
+VERSION = "1.9.0"
 
 # One entry per dongle, matched by the serial number written to its EEPROM.
 # The installer writes /opt/sdr-status/dongles.json; these are the defaults.
@@ -172,7 +174,8 @@ def status():
     others = [{"serial": k or "(none)", **v} for k, v in usb.items() if k not in known]
     return {"host": socket.gethostname(), "time": time.strftime("%H:%M:%S"), "version": VERSION,
             "dongles": cards, "others": others,
-            "can_restart": restart_ready(), "restartable": restart_labels()}
+            "can_restart": restart_ready(), "restartable": restart_labels(),
+            "update": _upd["latest"] if update_available() else None}
 
 
 # ---------------------------------------------------------------- logo --------
@@ -490,6 +493,7 @@ border:1px solid #3a4654;color:#e8ecf0;font-size:12px;font-weight:700;text-decor
 .chip.amber{border-color:#e0a020}.chip.amber i{background:#e0a020}
 .chip.red{border-color:#d9443a}.chip.red i{background:#d9443a}
 #meta{color:#93a0ad;font-size:13px}
+.updb{font-size:12px;font-weight:700;color:#2a1d00;background:#e0a020;border-radius:10px;padding:3px 9px;text-decoration:none}
 @media(max-width:600px){.chips{margin-left:0}}
 """
 
@@ -501,6 +505,7 @@ const SHORT = {'dump1090-fa':'1090', 'dump978-fa':'978', 'ais-catcher':'AIS'};
 const rate = n => n >= 1000 ? (n / 1000).toFixed(1) + 'k/min' : n + '/min';
 window.shBar = function(j) {
   const m = document.getElementById('meta'); if (m) m.textContent = j.host + ' · ' + j.time;
+  const ub = document.getElementById('updb'); ub.hidden = !j.update; if (j.update) ub.textContent = 'Update ' + j.update;
   document.getElementById('chips').innerHTML = j.dongles.map(d =>
     `<a class="chip ${esc(d.state)}" href="/status#r-${esc(d.serial)}" title="${esc(d.name + ' · ' + d.band + ': ' + d.label)}"><i></i>${esc(SHORT[d.service] || d.name)}<span>${d.state === 'red' ? 'unplugged' : d.state === 'amber' ? 'quiet' : rate(d.per_min)}</span></a>`).join('');
 };
@@ -533,7 +538,8 @@ def bar(cur, view_title=None):
         return '<a class="nav%s" href="%s">%s</a>' % (extra, href, label)
     pages = (html.escape(view_title) if view_title else "Pages") + " &#9662;"
     return ('<header class="bar"><a class="brand" href="/"><img src="/favicon.svg" alt="">SkyHarbor '
-            '<span class="ver">%s</span></a><nav class="navs" aria-label="SkyHarbor">' % VERSION
+            '<span class="ver">%s</span></a><a class="updb" id="updb" href="/status#updates" hidden>Update</a>'
+            '<nav class="navs" aria-label="SkyHarbor">' % VERSION
             + link("/", "Map", "map") + link("/status", "Status", "status")
             + '<span class="pg"><button type="button" class="nav%s" id="pgbtn" aria-haspopup="true" '
               'aria-expanded="false">%s</button><span class="pgmenu" id="pgmenu" role="menu" hidden></span>'
@@ -560,6 +566,7 @@ RESTARTABLE = {
     "fr24feed": (["fr24feed"], "the Flightradar24 feeder (fr24feed)"),
     "piaware": (["piaware"], "the FlightAware feeder (piaware)"),
     "adsbexchange": (["adsbexchange-feed", "adsbexchange-mlat"], "the ADS-B Exchange feeder"),
+    "rbfeeder": (["rbfeeder"], "the AirNav Radar feeder (rbfeeder)"),
 }
 RUN_DIR = os.environ.get("RUNTIME_DIRECTORY", "/run/sdr-status").split(":")[0]
 RESTART_DIR = os.path.join(RUN_DIR, "restart")
@@ -611,6 +618,12 @@ def restart_helper():
     finally:
         os.close(fd)
     for n in sorted(set(names)):
+        if n == UPDATE_REQUEST:
+            try:
+                install_update()
+            except Exception as e:      # never leave the helper half-done without saying why
+                print("update failed: %r" % e)
+            continue
         if n not in RESTARTABLE:
             print("ignored request for %r" % n)
             continue
@@ -625,6 +638,7 @@ Description=SkyHarbor restart buttons (restarts only the SkyHarbor feeder servic
 
 [Service]
 Type=oneshot
+TimeoutStartSec=300
 ExecStart=/usr/bin/python3 /opt/sdr-status/sdr_status.py --restart-helper
 """,
     HELPER_PATH_UNIT: """[Unit]
@@ -638,15 +652,23 @@ Unit=skyharbor-restart.service
 WantedBy=multi-user.target
 """,
     "/etc/systemd/system/sdr-status.service.d/runtime.conf": """[Service]
-# /run/sdr-status/restart: where the restart buttons leave their requests
+# /run/sdr-status/restart: where the restart and update buttons leave their requests
 RuntimeDirectory=sdr-status
 RuntimeDirectoryMode=0755
+# /var/lib/sdr-status: SkyHarbor's settings (automatic updates on or off)
+StateDirectory=sdr-status
+""",
+    # Stop Linux's TV-tuner driver grabbing the radios at boot (takes effect after a reboot).
+    "/etc/modprobe.d/skyharbor-rtl-blacklist.conf": """blacklist dvb_usb_rtl28xxu
+blacklist rtl2832
+blacklist rtl2830
+blacklist rtl2832_sdr
 """,
 }
 
 
 def setup():
-    """sudo python3 sdr_status.py --setup : one-time setup for restart buttons (run by the installer)."""
+    """sudo python3 sdr_status.py --setup : sets up the Restart and Update buttons (run by the installer)."""
     if os.geteuid() != 0:
         raise SystemExit("Run it as root:  sudo python3 /opt/sdr-status/sdr_status.py --setup")
     files = dict(SETUP_FILES)
@@ -675,6 +697,141 @@ def setup():
     subprocess.run(["systemctl", "daemon-reload"], check=True)
     subprocess.run(["systemctl", "enable", "--now", "skyharbor-restart.path"], check=True)
     print("SkyHarbor setup done. Now run:  systemctl restart sdr-status")
+
+
+# ---------------------------------------------------------------- updates ------
+# SkyHarbor checks GitHub for a newer sdr_status.py twice a day (and on "Check now").
+# Installing is done by the root helper above: it downloads the new file, checks it,
+# keeps the old one as sdr_status.py.bak, restarts the page and puts the old file back
+# if the new one doesn't come up. Only SkyHarbor's own page is updated, never the feeders.
+UPDATE_SRC = "https://raw.githubusercontent.com/WA7JH/pi-skyharbor-feeder/main/"
+UPDATE_REQUEST = "skyharbor-update"
+INSTALLED_FILE = "/opt/sdr-status/sdr_status.py"
+CHECK_EVERY = 12 * 3600
+STATE_DIR = os.environ.get("STATE_DIRECTORY", "").split(":")[0] or CACHE_DIR
+SETTINGS_FILE = os.path.join(STATE_DIR, "settings.json")
+_upd = {"latest": None, "notes": "", "checked": 0.0, "error": "", "requested": 0.0}
+
+
+def vtuple(v):
+    return tuple(int(x) for x in re.findall(r"\d+", v or "")[:3])
+
+
+def load_settings():
+    try:
+        with open(SETTINGS_FILE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_settings(data):
+    tmp = SETTINGS_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f)
+    os.replace(tmp, SETTINGS_FILE)
+
+
+def _fetch_head(url, limit):
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Range": "bytes=0-%d" % (limit - 1)})
+    with urllib.request.urlopen(req, timeout=15) as r:
+        return r.read(limit).decode("utf-8", "replace")
+
+
+def update_available():
+    return bool(_upd["latest"]) and vtuple(_upd["latest"]) > vtuple(VERSION)
+
+
+def check_updates():
+    try:
+        m = re.search(r'^VERSION = "([0-9.]+)"', _fetch_head(UPDATE_SRC + "sdr_status.py", 8192), re.M)
+        if not m:
+            raise ValueError("no version found")
+        latest, notes = m.group(1), ""
+        try:
+            sec = re.search(r"^## (\S+)[^\n]*\n(.*?)(?=^## |\Z)", _fetch_head(UPDATE_SRC + "CHANGELOG.md", 20000), re.M | re.S)
+            if sec and sec.group(1) == latest:
+                notes = re.sub(r"\*\*|`", "", sec.group(2).strip()).replace("\n- ", "\n• ")
+                notes = re.sub(r"^- ", "• ", notes)[:4000]
+        except (urllib.error.URLError, OSError, ValueError):
+            pass
+        with lock:
+            _upd.update(latest=latest, notes=notes, checked=time.time(), error="")
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        with lock:
+            _upd.update(checked=time.time(), error="Couldn't reach GitHub (%s)" % e.__class__.__name__)
+    if update_available() and load_settings().get("auto_update"):
+        request_update()
+
+
+def update_loop():
+    time.sleep(120)
+    while True:
+        check_updates()
+        time.sleep(CHECK_EVERY)
+
+
+def request_update():
+    if not update_available():
+        return 409, "SkyHarbor is already up to date"
+    if not restart_ready():
+        return 503, "Updating from the page isn't set up on this Pi yet"
+    with lock:
+        if time.time() - _upd["requested"] < 180:
+            return 429, "An update is already under way"
+        _upd["requested"] = time.time()
+    try:
+        open(os.path.join(RESTART_DIR, UPDATE_REQUEST), "w").close()
+    except OSError:
+        return 503, "Couldn't pass the request on"
+    return 200, "Updating to %s. SkyHarbor restarts and is back in about a minute." % _upd["latest"]
+
+
+def update_info():
+    with lock:
+        u = dict(_upd)
+    return {"current": VERSION, "latest": u["latest"], "available": update_available(), "notes": u["notes"],
+            "checked_ago": int(time.time() - u["checked"]) if u["checked"] else None, "error": u["error"],
+            "auto": bool(load_settings().get("auto_update")), "can_update": restart_ready(),
+            "updating": time.time() - u["requested"] < 180}
+
+
+def install_update():
+    """Root helper: replace sdr_status.py with the newest from GitHub, roll back if it fails."""
+    req = urllib.request.Request(UPDATE_SRC + "sdr_status.py", headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        text = r.read(5000000).decode("utf-8")
+    m = re.search(r'^VERSION = "([0-9.]+)"', text, re.M)
+    if not m or vtuple(m.group(1)) <= vtuple(VERSION):
+        print("update: nothing newer on GitHub")
+        return
+    compile(text, INSTALLED_FILE, "exec")          # refuses a damaged download (raises SyntaxError)
+    new, bak = INSTALLED_FILE + ".new", INSTALLED_FILE + ".bak"
+    with open(new, "w") as f:
+        f.write(text)
+    os.chmod(new, 0o644)
+    shutil.copy2(INSTALLED_FILE, bak)
+    os.replace(new, INSTALLED_FILE)
+    print("update: installed %s (was %s)" % (m.group(1), VERSION))
+    r = subprocess.run(["/usr/bin/python3", INSTALLED_FILE, "--setup"], capture_output=True, text=True, timeout=120)
+    print("update: setup", "ok" if r.returncode == 0 else r.stderr.strip()[-500:])
+    subprocess.run(["systemctl", "restart", "sdr-status"], timeout=60)
+    ok = False
+    for _ in range(20):
+        time.sleep(3)
+        try:
+            with urllib.request.urlopen("http://127.0.0.1:%d/status.json" % PORT, timeout=3) as r:
+                ok = json.load(r).get("version") == m.group(1)
+        except (OSError, ValueError):
+            ok = False
+        if ok:
+            break
+    if ok:
+        print("update: SkyHarbor %s is running" % m.group(1))
+        return
+    print("update: %s didn't start, putting %s back" % (m.group(1), VERSION))
+    shutil.copy2(bak, INSTALLED_FILE)
+    subprocess.run(["systemctl", "restart", "sdr-status"], timeout=60)
 
 
 # ---------------------------------------------------------------- home --------
@@ -716,6 +873,8 @@ NETWORKS = [
      "installed": "/etc/default/adsbexchange"},
     {"title": "Flightradar24", "url": "https://www.flightradar24.com/account/data-sharing", "proc": "fr24feed", "restart": "fr24feed",
      "installed": "/etc/fr24feed.ini"},
+    {"title": "AirNav Radar", "url": "https://www.airnavradar.com/", "proc": "rbfeeder", "restart": "rbfeeder",
+     "installed": "/usr/bin/rbfeeder"},
     {"title": "aiscatcher.org", "url": "https://www.aiscatcher.org/", "proc": "AIS-catcher", "restart": "ais-catcher",
      "installed": "/etc/AIS-catcher/config.json"},
     # Ship networks set up as extra AIS-catcher outputs: listed when its settings mention them.
@@ -863,6 +1022,14 @@ a.tile.down{opacity:.55}
 .item .rs{min-height:36px;padding:0 12px}
 .mlink{font-family:ui-monospace,Consolas,monospace;color:var(--link)}
 .item a{color:var(--link);text-decoration:none;font-weight:600}
+.btns{display:flex;gap:8px;flex-wrap:wrap}
+.rs.primary{background:#2fc4a8;color:#06210f;border-color:#2fc4a8}
+.dot.amber{background:var(--amber)}
+.sw{display:flex;align-items:flex-start;gap:12px;cursor:pointer}
+.sw input{width:20px;height:20px;margin:1px 0 0;accent-color:#2fc4a8;flex:none}
+details.item{display:block}
+details.item summary{cursor:pointer;color:var(--link);font-weight:600}
+.notes-text{white-space:pre-wrap;color:var(--txt);font-size:14px;line-height:1.5;margin-top:8px}
 .help{margin:16px;color:var(--dim);font-size:13px}
 .help code{color:var(--txt)}
 footer{padding:22px 16px 20px;color:var(--dim);font-size:12px}
@@ -879,7 +1046,9 @@ __BAR__
 <div class="list" id="nets"></div>
 <h2 id="feedsh">Data for other apps</h2>
 <div class="list" id="feeds"></div>
-<p class="help" id="rshelp" hidden>Restart buttons need a one-time setup on the Pi. In a terminal run
+<h2 id="updates">Updates</h2>
+<div class="list" id="upd"></div>
+<p class="help" id="rshelp" hidden>The Restart and Update buttons need a one-time setup on the Pi. In a terminal run
 <code>sudo python3 /opt/sdr-status/sdr_status.py --setup</code> then <code>sudo systemctl restart sdr-status</code>.</p>
 <footer>Pi SkyHarbor Feeder · Imagined by WA7JH · Built by Claude</footer>
 <script>window.SH_OWN_STATUS = true;</script>
@@ -944,7 +1113,7 @@ function renderHome(){
    <span class="mlink">${esc(host)}:${f.port}</span></div>`).join('');
 }
 document.addEventListener('click', async e => {
- const b = e.target.closest('button.rs'); if(!b) return;
+ const b = e.target.closest('button.rs[data-svc]'); if(!b) return;
  const svc = b.dataset.svc;
  if(!confirm('Restart ' + (labels[svc] || svc) + '?\n\nIt stops for a few seconds, then starts again.')) return;
  rs[svc] = {msg:'Restarting...', until:Date.now() + 30000}; renderStatus(); renderHome();
@@ -957,15 +1126,56 @@ document.addEventListener('click', async e => {
  }catch(err){ rs[svc] = {msg:'Could not reach the Pi'}; }
  renderStatus(); renderHome();
 });
+let loadedV = null, U = null, updMsg = '';
+function renderUpd(){
+ const u = U; if(!u) return;
+ const old = document.querySelector('#upd details'), open = old && old.open;
+ const state = u.updating ? 'Updating to ' + u.latest + '...' : u.available ? 'Version ' + u.latest + ' is available'
+  : u.error ? u.error : u.latest ? 'Up to date' : 'Not checked yet';
+ const checked = u.checked_ago === null ? '' : ' · checked ' + ago(u.checked_ago);
+ const install = u.available && u.can_update && !u.updating ? '<button type="button" class="rs primary" data-upd="install">Update now</button>' : '';
+ document.getElementById('upd').innerHTML =
+  `<div class="item"><span class="dot${u.available ? ' amber' : ''}"></span>
+   <div class="grow">SkyHarbor ${esc(u.current)}<div class="sub">${esc(state)}${checked}${updMsg ? ' · ' + esc(updMsg) : ''}</div></div>
+   <span class="btns"><button type="button" class="rs" data-upd="check">Check now</button>${install}</span></div>
+  <div class="item"><label class="sw grow"><input type="checkbox" id="autoupd"${u.auto ? ' checked' : ''}${u.can_update ? '' : ' disabled'}>
+   <span>Install updates automatically<div class="sub">SkyHarbor checks GitHub twice a day and installs new versions by itself. It only updates SkyHarbor's own pages, never FlightAware, Flightradar24 or the other feeders.</div></span></label></div>`
+  + (u.available && u.notes ? `<details class="item"${open ? ' open' : ''}><summary>What's new in ${esc(u.latest)}</summary><div class="notes-text">${esc(u.notes)}</div></details>` : '');
+}
+async function tickUpd(){ try{ U = await (await fetch('/update.json', {cache:'no-store'})).json(); renderUpd(); }catch(e){} }
+async function updPost(body){
+ const r = await fetch('/update', {method:'POST', headers:{'Content-Type':'application/json','X-SkyHarbor':'restart'}, body:JSON.stringify(body)});
+ return [r.ok, (await r.json()).message];
+}
+document.addEventListener('click', async e => {
+ const b = e.target.closest('button[data-upd]'); if(!b) return;
+ if(b.dataset.upd === 'install'){
+  if(!confirm('Update SkyHarbor to ' + U.latest + '?\n\nThe SkyHarbor pages restart and are back in about a minute. Your feeders keep running.')) return;
+  updMsg = 'Starting the update...'; renderUpd();
+  try{ const [ok, msg] = await updPost({action:'install'}); updMsg = msg; }catch(err){ updMsg = 'Could not reach the Pi'; }
+ } else {
+  b.disabled = true; updMsg = 'Checking...'; renderUpd();
+  try{ const [ok, msg] = await updPost({action:'check'}); updMsg = ''; }catch(err){ updMsg = 'Could not reach the Pi'; }
+ }
+ tickUpd();
+});
+document.addEventListener('change', async e => {
+ if(e.target.id !== 'autoupd') return;
+ try{ const [ok, msg] = await updPost({action:'auto', auto:e.target.checked}); updMsg = ok ? (e.target.checked ? 'Automatic updates on' : 'Automatic updates off') : msg; }
+ catch(err){ updMsg = 'Could not reach the Pi'; }
+ tickUpd();
+});
 async function tick(){
  try{const r=await fetch('/status.json',{cache:'no-store'});
-  S = await r.json(); renderStatus(); document.getElementById('err').style.display='none'}
+  S = await r.json();
+  if(loadedV === null) loadedV = S.version; else if(S.version !== loadedV) { location.reload(); return; }
+  renderStatus(); document.getElementById('err').style.display='none'}
  catch(e){document.getElementById('err').style.display='block'}
 }
 async function tickHome(){
  try{const r=await fetch('/home.json',{cache:'no-store'}); H = await r.json(); renderHome();}catch(e){}
 }
-tick(); setInterval(tick,2000); tickHome(); setInterval(tickHome,10000);
+tick(); setInterval(tick,2000); tickHome(); setInterval(tickHome,10000); tickUpd(); setInterval(tickUpd,15000);
 </script></body></html>"""
 
 
@@ -1165,6 +1375,9 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path.startswith("/home.json"):
             body = json.dumps(home_data()).encode()
             ctype = "application/json"
+        elif self.path.split("?")[0] == "/update.json":
+            body = json.dumps(update_info()).encode()
+            ctype = "application/json"
         elif self.path.split("?")[0] in ("/home", "/home/"):
             # The old home page's list is now on the status page.
             self.send_response(302)
@@ -1220,7 +1433,8 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self):
-        if self.path.split("?")[0] != "/restart":
+        route = self.path.split("?")[0]
+        if route not in ("/restart", "/update"):
             self.send_error(404)
             return
         # Only SkyHarbor's own page can ask: other sites can't send this header without the
@@ -1232,10 +1446,30 @@ class Handler(BaseHTTPRequestHandler):
         else:
             try:
                 n = int(self.headers.get("Content-Length") or 0)
-                key = json.loads(self.rfile.read(min(n, 1000)) or b"{}").get("service")
-            except (ValueError, AttributeError):
-                key = None
-            code, msg = request_restart(key)
+                req = json.loads(self.rfile.read(min(n, 1000)) or b"{}")
+                if not isinstance(req, dict):
+                    raise ValueError
+            except ValueError:
+                req = {}
+            if route == "/restart":
+                code, msg = request_restart(req.get("service"))
+            elif req.get("action") == "check":
+                check_updates()
+                code, msg = 200, "Checked"
+            elif req.get("action") == "install":
+                code, msg = request_update()
+            elif req.get("action") == "auto":
+                try:
+                    settings = load_settings()
+                    settings["auto_update"] = bool(req.get("auto"))
+                    save_settings(settings)
+                    code, msg = 200, "Saved"
+                    if settings["auto_update"] and update_available():
+                        request_update()
+                except OSError:
+                    code, msg = 503, "Couldn't save the setting"
+            else:
+                code, msg = 400, "Unknown request"
         body = json.dumps({"ok": code == 200, "message": msg}).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
@@ -1281,6 +1515,7 @@ if __name__ == "__main__":
     except OSError:
         pass
     cache_init()
+    threading.Thread(target=update_loop, daemon=True).start()
     for d in DONGLES:
         threading.Thread(target=listen, args=(d,), daemon=True).start()
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()

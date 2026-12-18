@@ -113,7 +113,11 @@ Tap **Status** in the bar, or open `http://PI:8095/status`. Bookmark it on your 
 - **Amber (no signal):** plugged in but hearing nothing. Check the antenna and cable.
 - **Red (UNPLUGGED):** that dongle isn't connected. Unplug a USB cable and its card turns red within 2 seconds, which shows you which stick is which.
 
-**Restart buttons.** Each radio card and each network has a **Restart** button for its program (dump1090-fa, dump978-fa, AIS-catcher, fr24feed, piaware or the ADS-B Exchange feeder). It asks first, and each one can be restarted once every 30 seconds. The page can't do anything else: a small service on the Pi restarts only those programs. Anyone on your home network who can open the page can press them, so don't open port 8095 to the internet. If you installed before version 1.8.0, set the buttons up once with `sudo python3 /opt/sdr-status/sdr_status.py --setup` and then `sudo systemctl restart sdr-status`.
+**Restart buttons.** Each radio card and each network has a **Restart** button for its program (dump1090-fa, dump978-fa, AIS-catcher, fr24feed, piaware or the ADS-B Exchange feeder). It asks first, and each one can be restarted once every 30 seconds. The page can't do anything else: a small service on the Pi restarts only those programs. Anyone on your home network who can open the page can press them, so don't open port 8095 to the internet. If you installed before version 1.9.0, set the Restart and Update buttons up once with `sudo python3 /opt/sdr-status/sdr_status.py --setup` and then `sudo systemctl restart sdr-status`.
+
+### Updates
+
+SkyHarbor can update itself. The **Updates** section at the bottom of the Status page shows your version and the newest one, with **Check now** and **Update now** buttons and a list of what's new. Turn on **Install updates automatically** and it installs new versions by itself (it checks GitHub twice a day). Updates only replace SkyHarbor's own program, never the feeders, and if a new version doesn't start, the previous one is put back automatically.
 
 ### The SkyHarbor map
 
