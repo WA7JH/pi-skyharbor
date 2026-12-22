@@ -35,7 +35,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = 8095
-VERSION = "2.4.1"
+VERSION = "2.4.2"
 
 # One entry per dongle, matched by the serial number written to its EEPROM.
 # The installer writes /opt/sdr-status/dongles.json; these are the defaults.
@@ -701,6 +701,9 @@ def map_data():
 # (the Pi's local day). Sampled every 10 seconds from what the decoders already publish.
 RANGE_EVERY = 10
 RANGE_MAX_NM = 400            # beyond this a position is taken to be wrong
+RANGE_AGREE_NM = 5            # two reports this close together agree
+RANGE_KEEP = 60               # how long an aircraft's last report waits for a second one to compare with
+RANGE_KEEP_SHIP = 600         # moored ships may only report every 3 minutes
 _range = {}                   # serial -> {"now", "mins": deque of (minute, best), "day", "today"}
 
 
@@ -714,45 +717,75 @@ def distance_nm(lat1, lon1, lat2, lon2):
 
 
 def range_targets(d):
-    """{id: (lat, lon, name)} for what this radio is hearing directly, right now."""
+    """{id: (lat, lon, name, t)} for what this radio is hearing directly, right now.
+    t is when the position was heard, or None if the decoder doesn't say."""
     out = {}
     if d.get("aircraft_json"):
-        for a in (_load_json(d["aircraft_json"]) or {}).get("aircraft", []):
+        j = _load_json(d["aircraft_json"]) or {}
+        for a in j.get("aircraft", []):
             # Leave out positions this radio didn't hear from the aircraft itself: worked out
             # by a network (MLAT) or repeated by a ground station (TIS-B, ADS-R).
             if (a.get("lat") is None or a.get("lon") is None or a.get("seen_pos", 0) > 30
                     or "lat" in (a.get("mlat") or []) or "lat" in (a.get("tisb") or [])
                     or str(a.get("type", "")).startswith(("tisb", "adsr", "mlat"))):
                 continue
-            out[a.get("hex", "")] = (a["lat"], a["lon"], (a.get("flight") or "").strip() or a.get("hex", "").upper())
+            t = j["now"] - a["seen_pos"] if "now" in j and "seen_pos" in a else None
+            out[a.get("hex", "")] = (a["lat"], a["lon"],
+                                     (a.get("flight") or "").strip() or a.get("hex", "").upper(), t)
     elif d.get("service") == "ais-catcher":
         for v in map_ships():
             if v["kind"] in ("Base station", "Aid to navigation", "SAR aircraft") or (v["age"] or 0) > 60:
                 continue
-            out[v["mmsi"]] = (v["lat"], v["lon"], v["name"] or str(v["mmsi"]))
+            # AIS-catcher's age is for any message, even one with no position in it, so it can't
+            # say when the position was heard.
+            out[v["mmsi"]] = (v["lat"], v["lon"], v["name"] or str(v["mmsi"]), None)
     return out
+
+
+def range_confirmed(prev, key, lat, lon, t, now):
+    """True once two different reports from the same aircraft or ship agree on where it is.
+    prev keeps the newest report from each: {id: {"lat", "lon", "t", "at", "ok"}}."""
+    p = prev.get(key)
+    if p:
+        if t is not None and p["t"] is not None:
+            same = abs(t - p["t"]) < 1               # both times are rounded to 0.1 s
+        else:
+            same = (lat, lon) == (p["lat"], p["lon"])
+        if same:                                     # the report we already have, still listed
+            p["at"] = now
+            return p["ok"]
+    ok = False
+    if p:
+        # An aircraft may have moved on since: allow 720 knots.
+        far = max(RANGE_AGREE_NM, abs(t - p["t"]) * 0.2) if t is not None and p["t"] is not None else RANGE_AGREE_NM
+        ok = distance_nm(p["lat"], p["lon"], lat, lon)[0] <= far
+    prev[key] = {"lat": lat, "lon": lon, "t": t, "at": now, "ok": ok}
+    return ok
 
 
 def range_sample(d, st, now=None):
     now = now or time.time()
     r = _range.setdefault(d["serial"], {"now": None, "mins": collections.deque(), "day": "", "today": None, "prev": {}})
-    best, seen = None, {}
-    for key, (lat, lon, name) in range_targets(d).items():
+    best, prev = None, r["prev"]
+    for key, (lat, lon, name, t) in range_targets(d).items():
         try:
-            nm, brg = distance_nm(st["lat"], st["lon"], float(lat), float(lon))
+            lat, lon = float(lat), float(lon)
+            nm, brg = distance_nm(st["lat"], st["lon"], lat, lon)
         except (TypeError, ValueError):
             continue
-        seen[key] = nm
-        # One bad position mustn't set a record: it has to be there in two samples, close together.
-        if nm > RANGE_MAX_NM or abs(r["prev"].get(key, -99) - nm) > 5:
+        # One bad position mustn't set a record, however long it stays listed.
+        if not range_confirmed(prev, key, lat, lon, t, now) or nm > RANGE_MAX_NM:
             continue
         if best is None or nm > best["nm"]:
             best = {"nm": round(nm, 1), "brg": round(brg) % 360, "name": name, "t": int(now)}
+    keep = RANGE_KEEP if d.get("aircraft_json") else RANGE_KEEP_SHIP
+    for key in [k for k, p in prev.items() if now - p["at"] > keep]:
+        del prev[key]
     day = time.strftime("%Y-%m-%d", time.localtime(now))
     minute = int(now // 60)
     changed = False
     with lock:
-        r["prev"], r["now"] = seen, best
+        r["now"] = best
         if r["day"] != day:
             r["day"], r["today"] = day, None
         while r["mins"] and r["mins"][0][0] <= minute - 60:
@@ -1178,7 +1211,7 @@ WATCHDOG_DEFAULTS = {
     "MISSING_CHECKS": "2",     # checks (minutes) a radio must be gone before acting
     "POWER_OFF_SECONDS": "20",  # how long USB power stays off
     "CYCLE_GAP_MINUTES": "10",  # at least this long between power cycles
-    "MAX_CYCLES": "3",         # then stop cycling and just alert, until every radio is back
+    "MAX_CYCLES": "3",         # tries for each radio, then just alert until that radio is back
     "NO_DATA_MINUTES_1090": "15",  # 1090 plugged in but silent this long: restart dump1090-fa (0 = off)
     "NTFY_SERVER": "https://ntfy.sh",
     "NTFY_TOPIC": "",          # empty = no phone alerts
@@ -1322,6 +1355,11 @@ def usb_storage_in_use():
     return False
 
 
+def shared_ethernet(model):
+    """True for models whose wired network hangs off the same USB hub (1-1) as the sockets."""
+    return bool(re.search(r"Pi (2|3|Model B)", model))
+
+
 def usb_targets(model, ports):
     """The uhubctl hubs that cut power to the Pi's own USB sockets, parents first, as argument lists."""
     if any(m in model for m in ("Pi 4", "Pi 400", "Compute Module 4")):
@@ -1329,7 +1367,7 @@ def usb_targets(model, ports):
     elif "Pi 5" in model or "Pi 500" in model:
         # All four sockets share one switch; which hub numbers they are varies, so switch them all.
         t = [["-l", os.path.basename(h)[3:]] for h in sorted(glob.glob("/sys/bus/usb/devices/usb*"))]
-    elif re.search(r"Pi (2|3|Model B)", model):
+    elif shared_ethernet(model):
         t = [["-l", "1-1", "-p", "2"]]               # port 2 is all the sockets; port 1 is the wired network
     else:
         t = [["-l", "1-1"]]
@@ -1348,9 +1386,11 @@ def _uhubctl(target, action):
 
 
 def usb_power_cycle(c, ports):
-    """Turn USB power off and on. Returns a short description of what was done."""
+    """Turn USB power off and on. Returns a short description of what was done, or None if
+    there was nothing it could safely do."""
     off = max(5, min(wd_num(c, "POWER_OFF_SECONDS"), 60))
-    targets, extra = usb_targets(_model(), ports)
+    model = _model()
+    targets, extra = usb_targets(model, ports)
     if shutil.which("uhubctl"):
         def stop(*_):
             raise SystemExit("stopped")
@@ -1368,8 +1408,9 @@ def usb_power_cycle(c, ports):
         note = "; radios on a hub with its own power supply may have stayed powered" if extra else ""
         return "USB power off %d s%s" % (off, note)
     # No uhubctl: make the hub drop and re-find its devices. Not a true power cut.
+    # Hub 1-1 also carries wired Ethernet on some models, so it's left alone there.
     done = []
-    for h in sorted({"1-1"} | extra):
+    for h in sorted(extra if shared_ethernet(model) else {"1-1"} | extra):
         p = "/sys/bus/usb/devices/%s/authorized" % h
         if os.path.exists(p):
             try:
@@ -1380,7 +1421,9 @@ def usb_power_cycle(c, ports):
                 with open(p, "w") as f:
                     f.write("1")
             done.append(h)
-    return "USB hub reset %s (uhubctl not installed, so no power cut)" % (", ".join(done) or "none")
+    if not done:
+        return None
+    return "USB hub reset %s (uhubctl not installed, so no power cut)" % ", ".join(done)
 
 
 def _svc_state(unit):
@@ -1428,12 +1471,16 @@ def watchdog():
             st = json.load(f)
     except (OSError, ValueError):
         st = {}
-    st.setdefault("missing", {})      # serial -> {"since": t, "checks": n, "alerted": bool}
+    # serial -> {"since": t, "checks": n, "alerted": bool, "cycles": tries, "gave_up": bool, "stuck": bool}
+    st.setdefault("missing", {})
     st.setdefault("ports", {})        # serial -> last USB port seen
     st.setdefault("restarts", {})     # unit -> time of last restart
-    st.setdefault("cycles", 0)
     st.setdefault("last_cycle", 0)
-    st.setdefault("gave_up", False)
+    # Up to 2.4.1 there was one count for all radios; a radio already down keeps it.
+    cycles, gave_up = st.pop("cycles", 0), st.pop("gave_up", False)
+    for m in st["missing"].values():
+        m.setdefault("cycles", cycles if m.get("alerted") else 0)
+        m.setdefault("gave_up", bool(gave_up and m.get("alerted")))
     now = time.time()
     enabled = c.get("ENABLED", "1") == "1"
     health = None
@@ -1464,7 +1511,8 @@ def watchdog():
                     wd_alert(c, "%s radio back" % d.get("name", "radio"),
                              "%s is back on USB port %s after %d min." % (label(d), usb[s]["usb_port"], mins))
             else:
-                m = st["missing"].setdefault(s, {"since": now, "checks": 0, "alerted": False})
+                m = st["missing"].setdefault(s, {"since": now, "checks": 0, "alerted": False,
+                                                 "cycles": 0, "gave_up": False})
                 m["checks"] += 1
 
         need = max(1, wd_num(c, "MISSING_CHECKS"))
@@ -1473,48 +1521,63 @@ def watchdog():
             m = st["missing"][d["serial"]]
             if not m["alerted"]:
                 m["alerted"] = True
-                st["cycles"], st["gave_up"] = 0, False     # a new drop gets its own tries
                 where = st["ports"].get(d["serial"], "unknown port")
                 wd_log("DROPPED", "%s is gone from USB (last seen on %s)" % (label(d), where), hl())
                 wd_alert(c, "%s radio dropped" % d.get("name", "radio"),
                          "%s is gone from USB (last on port %s). Power flag %s, %s C."
                          % (label(d), where, hl()["throttled"], hl()["temp_c"]), urgent=True)
 
-        if not down:
-            if st["cycles"] or st["gave_up"]:
-                st["cycles"], st["gave_up"] = 0, False
-        elif c.get("POWER_CYCLE", "1") == "1" and usb_storage_in_use():
-            if not st["gave_up"]:
-                st["gave_up"] = True
-                wd_log("GAVE UP", "This Pi runs from a USB drive, so USB power is never switched; "
-                       "%s needs a hands-on check" % ", ".join(label(d) for d in down), hl())
-        elif c.get("POWER_CYCLE", "1") == "1":
-            gap = wd_num(c, "CYCLE_GAP_MINUTES") * 60
-            if st["cycles"] < wd_num(c, "MAX_CYCLES"):
-                if now - st["last_cycle"] >= gap:
-                    ports = {st["ports"][d["serial"]] for d in down if d["serial"] in st["ports"]}
-                    names = ", ".join(d.get("name", d["serial"]) for d in down)
-                    st["cycles"] += 1
+        # Each radio has its own tries, counted until it's back, so one that comes and goes
+        # can't earn a dead one any more power cycles.
+        trying = [d for d in down if not st["missing"][d["serial"]]["gave_up"]]
+        if trying and c.get("POWER_CYCLE", "1") == "1" and usb_storage_in_use():
+            for d in trying:
+                st["missing"][d["serial"]]["gave_up"] = True
+            wd_log("GAVE UP", "This Pi runs from a USB drive, so USB power is never switched; "
+                   "%s needs a hands-on check" % ", ".join(label(d) for d in trying), hl())
+        elif trying and c.get("POWER_CYCLE", "1") == "1":
+            for d in trying:
+                m = st["missing"][d["serial"]]
+                if m["cycles"] >= wd_num(c, "MAX_CYCLES"):
+                    m["gave_up"] = True
+                    wd_log("GAVE UP", "%s still gone after %d power cycles; needs a hands-on check "
+                           "(stick, cable, connector, or USB power)" % (label(d), m["cycles"]), hl())
+                    wd_alert(c, "%s radio still down" % d.get("name", "radio"),
+                             "%s is still gone after %d USB power cycles. It needs a hands-on check."
+                             % (label(d), m["cycles"]), urgent=True)
+            trying = [d for d in trying if not st["missing"][d["serial"]]["gave_up"]]
+            if trying and now - st["last_cycle"] >= wd_num(c, "CYCLE_GAP_MINUTES") * 60:
+                ports = {st["ports"][d["serial"]] for d in trying if d["serial"] in st["ports"]}
+                how = usb_power_cycle(c, ports)
+                if how is None:
+                    # Nothing was reset, so it isn't a try: they start once uhubctl is installed.
+                    new = [d for d in trying if not st["missing"][d["serial"]].get("stuck")]
+                    for d in new:
+                        st["missing"][d["serial"]]["stuck"] = True
+                    if new:
+                        why = ("without uhubctl that could cut the wired network" if shared_ethernet(_model())
+                               else "this Pi needs uhubctl for that")
+                        text = ("%s: USB not reset, because %s. Install it with: sudo apt install uhubctl"
+                                % (", ".join(label(d) for d in new), why))
+                        wd_log("NOT RESET", text, hl())
+                        wd_alert(c, "can't power-cycle USB", text, urgent=True)
+                else:
                     st["last_cycle"] = now
-                    how = usb_power_cycle(c, ports)
+                    for d in trying:
+                        st["missing"][d["serial"]]["cycles"] += 1
                     time.sleep(15)
                     usb = radios()
-                    back = [d for d in down if d["serial"] in usb]
-                    wd_log("POWER CYCLE", "try %d for %s: %s; back: %s" % (
-                        st["cycles"], names, how, ", ".join(d.get("name", "") for d in back) or "none"), hl())
+                    back = [d for d in trying if d["serial"] in usb]
+                    wd_log("POWER CYCLE", "%s: %s; back: %s" % (
+                        ", ".join("try %d for %s" % (st["missing"][d["serial"]]["cycles"], d.get("name", d["serial"]))
+                                  for d in trying),
+                        how, ", ".join(d.get("name", "") for d in back) or "none"), hl())
                     # Every radio lost power, so every decoder with a radio restarts.
                     for d in DONGLES:
                         if d["serial"] in usb and d.get("service") and _svc_enabled(d["service"]):
                             res = _restart(d["service"])
                             st["restarts"][d["service"]] = time.time()
                             wd_log("RESTART", "%s after the power cycle: %s" % (d["service"], res), hl())
-            elif not st["gave_up"]:
-                st["gave_up"] = True
-                names = ", ".join(label(d) for d in down)
-                wd_log("GAVE UP", "%s still gone after %d power cycles; needs a hands-on check "
-                       "(stick, cable, connector, or USB power)" % (names, st["cycles"]), hl())
-                wd_alert(c, "radio still down", "%s is still gone after %d USB power cycles. "
-                         "It needs a hands-on check." % (names, st["cycles"]), urgent=True)
 
         if c.get("RESTART_SERVICES", "1") == "1":
             cards = None
@@ -1545,10 +1608,13 @@ def watchdog():
     with open(WATCHDOG_STATE + ".new", "w") as f:
         json.dump(st, f)
     os.replace(WATCHDOG_STATE + ".new", WATCHDOG_STATE)
+    gone = [st["missing"][d["serial"]] for d in DONGLES if d["serial"] in st["missing"]]
     summary = {"enabled": enabled, "last_run": time.time(), "alerts": bool(c.get("NTFY_TOPIC")),
                "power_cycle": c.get("POWER_CYCLE", "1") == "1", "uhubctl": bool(shutil.which("uhubctl")),
+               "shared_ethernet": shared_ethernet(_model()),
                "missing": sorted(s for s, m in st["missing"].items() if m.get("alerted")),
-               "cycles": st["cycles"], "gave_up": st["gave_up"]}
+               "cycles": max((m["cycles"] for m in gone if m["gave_up"]), default=0),
+               "gave_up": any(m["gave_up"] for m in gone)}
     with open(WATCHDOG_STATUS + ".new", "w") as f:
         json.dump(summary, f)
     os.chmod(WATCHDOG_STATUS + ".new", 0o644)
@@ -2693,7 +2759,7 @@ async function tick(){
 async function tickHome(){
  try{const r=await fetch('/home.json',{cache:'no-store'}); H = await r.json(); renderHome();}catch(e){}
 }
-const WD_DOT = {'DROPPED':' down', 'GAVE UP':' down', 'POWER CYCLE':' amber', 'RESTART':' amber', 'BACK':''};
+const WD_DOT = {'DROPPED':' down', 'GAVE UP':' down', 'NOT RESET':' down', 'POWER CYCLE':' amber', 'RESTART':' amber', 'BACK':''};
 function renderWd(w){
  const el = document.getElementById('wd');
  if(!w.installed){ el.innerHTML = `<div class="item"><span class="dot amber"></span><div class="grow">Not set up yet
@@ -2701,7 +2767,9 @@ function renderWd(w){
  const fresh = w.last_ago < 180, on = w.enabled && fresh;
  const bits = [w.enabled ? 'Checks the radios every minute' : 'Turned off in /etc/skyharbor-watchdog.conf',
   'last check ' + ago(w.last_ago), w.alerts ? 'phone alerts on' : 'phone alerts off (set NTFY_TOPIC)'];
- if(w.enabled && !w.uhubctl) bits.push('uhubctl not installed yet, so it can only reset USB, not switch its power');
+ if(w.enabled && !w.uhubctl) bits.push(w.shared_ethernet
+  ? 'uhubctl not installed yet, so it leaves the USB sockets alone (resetting them could cut the wired network)'
+  : 'uhubctl not installed yet, so it can only reset USB, not switch its power');
  if(w.gave_up) bits.push('stopped power-cycling after ' + w.cycles + ' tries: a radio needs a hands-on check');
  let h = `<div class="item"><span class="dot${on ? (w.missing.length ? ' down' : '') : ' amber'}"></span>
    <div class="grow">${on ? (w.missing.length ? 'A radio is missing' : 'All radios present') : (w.enabled ? 'Not running' : 'Off')}

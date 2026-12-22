@@ -2,6 +2,14 @@
 
 All notable changes to Pi SkyHarbor Feeder (formerly pi-sdr-feeder). Newest first.
 
+## 2.4.2 — 2026-12-22
+
+- **Raspberry Pi 2 and 3 (and the original Model B): the watchdog no longer risks the wired network.** If `uhubctl` wasn't installed, it reset the USB hub that also carries wired Ethernet. Now it leaves that hub alone and says so once in the event list (and by phone alert, if you use them). Its tries begin when `uhubctl` is installed, which setup normally does for you.
+- **Each radio has its own count of power cycles.** Before, all radios shared one count, so a second radio dropping gave a dead one more tries, and the power kept being cut for the radios that still worked. Now a radio that has used its tries (`MAX_CYCLES`, normally 3) gets no more until it's back.
+- **One bad position can't set a distance record.** The same report could still be listed 10 seconds later and confirm itself. Now two different reports have to agree. A ship counts once its position has changed at least slightly, so a moored one can take a few minutes to appear.
+- A wrong record already set today stays until midnight on the Pi's clock.
+- Added tests: `python3 -m unittest discover tests`.
+
 ## 2.4.1 — 2026-12-22
 
 - **CommsUnit can now tell how old a drone's position is** when it reads this feeder's drone list, `http://PI:8095/map.json`. The list now has the Pi's time (`ts`), and each drone has the time its position was heard (`ts`), both in milliseconds since 1970. Before, a position up to a minute old looked new.
