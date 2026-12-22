@@ -20,4 +20,4 @@ This repo is public. It owns the **Raspberry Pi feeder**: the installer, radio s
 
 - The version number is in two places that must match: `SKYHARBOR_VERSION` in `install.sh` and `VERSION` in `sdr_status.py`.
 - For each update, add an entry at the top of `CHANGELOG.md`, push to GitHub, and give Jamie a local download.
-- Jamie's own Pi is on a roof and hard to reach. Avoid changes that could leave a Pi needing hands-on recovery, and say so if a step carries that risk.
+- Assume the Pi may be hard to reach. Avoid changes that could leave one needing hands-on recovery, and say so if a step carries that risk.
