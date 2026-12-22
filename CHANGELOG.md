@@ -2,6 +2,11 @@
 
 All notable changes to Pi SkyHarbor Feeder (formerly pi-sdr-feeder). Newest first.
 
+## 2.4.4 — 2026-12-22
+
+- **CommsUnit can now show how fast a drone is climbing or descending** when it reads this feeder's drone list, `http://PI:8095/map.json`. Each drone has its climb rate (`vr`) in feet a minute, or null when the drone doesn't send one.
+- The SkyHarbor map looks and works the same.
+
 ## 2.4.3 — 2026-12-22
 
 - **Tidied the comments in the two drone files,** `remoteid.py` and the receiver's `main.c`. Nothing works differently.

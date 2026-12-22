@@ -35,7 +35,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = 8095
-VERSION = "2.4.3"
+VERSION = "2.4.4"
 
 # One entry per dongle, matched by the serial number written to its EEPROM.
 # The installer writes /opt/sdr-status/dongles.json; these are the defaults.
@@ -340,7 +340,7 @@ def map_drones():
         return []
     now, pilots, out = time.time(), pilots_shown(), []
     for d in rx.snapshot(DRONE_KEEP):
-        d = {k: d[k] for k in ("id", "idt", "ua", "lat", "lon", "alt", "hgt", "hgtRef", "spd", "trk", "status",
+        d = {k: d[k] for k in ("id", "idt", "ua", "lat", "lon", "alt", "hgt", "hgtRef", "spd", "trk", "vr", "status",
                                "pilot", "op", "desc", "ts")}
         d["age"] = max(0, int(now - d["ts"] / 1000))      # "ts" is when its position was heard, in ms
         if not pilots:                # the page never even receives these unless they're turned on

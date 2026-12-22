@@ -258,6 +258,32 @@ class Range(unittest.TestCase):
         self.assertEqual(s._range["A"]["prev"], {})
 
 
+class DroneList(unittest.TestCase):
+    """The drone list in map.json, which CommsUnit also reads."""
+
+    def drones(self, pilots=False, **kw):
+        d = {"id": "TEST1", "idt": "serial", "ua": "Helicopter or multirotor", "lat": 47.6, "lon": -122.6, "alt": 300,
+             "hgt": 200, "hgtRef": "takeoff", "spd": 10, "trk": 90, "vr": -394, "status": "airborne", "op": "OP1", "desc": "",
+             "pilot": {"lat": 47.5, "lon": -122.5, "kind": "live"}, "ts": 1_800_000_000_000, "mac": "AA", "macs": ["AA"],
+             "rssi": -60, "via": ["bt4"]}
+        rx = mock.Mock()
+        rx.snapshot.return_value = [dict(d, **kw)]
+        with mock.patch.dict(s._drones, rx=rx), mock.patch.object(s, "pilots_shown", return_value=pilots):
+            return json.loads(json.dumps(s.map_drones()))[0]
+
+    def test_climb_rate(self):
+        self.assertEqual(self.drones()["vr"], -394)
+        self.assertEqual(self.drones(vr=0)["vr"], 0)
+        d = self.drones(vr=None)                    # unknown: still in the list, as null
+        self.assertIn("vr", d)
+        self.assertIsNone(d["vr"])
+
+    def test_pilot_stays_out_unless_shown(self):
+        d = self.drones()
+        self.assertEqual((d["pilot"], d["op"]), (None, ""))
+        self.assertEqual(self.drones(pilots=True)["op"], "OP1")
+
+
 class Version(unittest.TestCase):
     def test_versions_match(self):
         root = os.path.dirname(os.path.abspath(s.__file__))
