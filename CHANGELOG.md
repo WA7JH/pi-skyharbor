@@ -2,6 +2,11 @@
 
 All notable changes to Pi SkyHarbor Feeder (formerly pi-sdr-feeder). Newest first.
 
+## 2.4.1 — 2026-12-22
+
+- **CommsUnit can now tell how old a drone's position is** when it reads this feeder's drone list, `http://PI:8095/map.json`. The list now has the Pi's time (`ts`), and each drone has the time its position was heard (`ts`), both in milliseconds since 1970. Before, a position up to a minute old looked new.
+- The SkyHarbor map looks and works the same. Pilot positions and operator IDs still stay out of the list unless **Show pilot positions** is on.
+
 ## 2.4.0 — 2026-12-22
 
 - **Optional drone tracking.** With an ESP32-S3 board on USB (such as a Seeed XIAO ESP32-S3, about $10), SkyHarbor shows drones that broadcast FAA Remote ID over Wi-Fi or Bluetooth. Install it with `sudo python3 /opt/sdr-status/sdr_status.py --setup-drones`.

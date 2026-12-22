@@ -35,7 +35,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = 8095
-VERSION = "2.4.0"
+VERSION = "2.4.1"
 
 # One entry per dongle, matched by the serial number written to its EEPROM.
 # The installer writes /opt/sdr-status/dongles.json; these are the defaults.
@@ -342,7 +342,7 @@ def map_drones():
     for d in rx.snapshot(DRONE_KEEP):
         d = {k: d[k] for k in ("id", "idt", "ua", "lat", "lon", "alt", "hgt", "hgtRef", "spd", "trk", "status",
                                "pilot", "op", "desc", "ts")}
-        d["age"] = max(0, int(now - d.pop("ts") / 1000))
+        d["age"] = max(0, int(now - d["ts"] / 1000))      # "ts" is when its position was heard, in ms
         if not pilots:                # the page never even receives these unless they're turned on
             d["pilot"], d["op"] = None, ""
         out.append(d)
@@ -685,10 +685,14 @@ def map_page():
 
 
 def map_data():
-    return {"time": time.strftime("%H:%M:%S"), "host": socket.gethostname(),
+    data = {"time": time.strftime("%H:%M:%S"), "host": socket.gethostname(),
             "station": get_station(), "aircraft": map_aircraft(), "ships": map_ships(),
             "aprs": map_aprs(), "aprs_on": any(d["service"] == APRS_SERVICE for d in DONGLES),
             "drones": map_drones(), "drones_on": drones_installed(), "cache": cache_info()}
+    # The Pi's clock in ms. CommsUnit takes each drone's "ts" from it to get the position's age,
+    # so it's read last: no drone's "ts" can be later than this one.
+    data["ts"] = int(time.time() * 1000)
+    return data
 
 
 
