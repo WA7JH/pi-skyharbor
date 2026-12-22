@@ -1,0 +1,46 @@
+# Builds the ESP32-S3 drone receiver firmware and publishes it once per firmware version.
+# SkyHarbor only installs the exact file whose checksum is in sdr_status.py, so a published
+# version is never replaced: change FW_VERSION in main.c (and TAG here) for a new one.
+name: Drone receiver firmware
+on:
+  push:
+    branches: [main]
+    paths: ['firmware/**', '.github/workflows/firmware.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  TAG: remoteid-fw-1.0.0
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: espressif/idf:v5.4.1
+    defaults:
+      run:
+        shell: bash
+        working-directory: firmware/remoteid-esp32s3
+    steps:
+      - uses: actions/checkout@v4
+      - run: . $IDF_PATH/export.sh && idf.py build
+      - run: . $IDF_PATH/export.sh && cd build && esptool.py --chip esp32s3 merge_bin -o remoteid-esp32s3.bin @flash_args && sha256sum remoteid-esp32s3.bin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: remoteid-esp32s3
+          path: firmware/remoteid-esp32s3/build/remoteid-esp32s3.bin
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: remoteid-esp32s3
+      - run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then echo "$TAG is already published"; exit 0; fi
+          gh release create "$TAG" remoteid-esp32s3.bin --target "$GITHUB_SHA" --latest=false \
+            --title "Drone receiver firmware 1.0.0" \
+            --notes "For the ESP32-S3. SkyHarbor downloads and installs this for you. Source: firmware/remoteid-esp32s3 (GPL v3)."
