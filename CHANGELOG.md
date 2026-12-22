@@ -2,6 +2,15 @@
 
 All notable changes to Pi SkyHarbor Feeder (formerly pi-sdr-feeder). Newest first.
 
+## 2.4.0 — 2026-12-22
+
+- **Optional drone tracking.** With an ESP32-S3 board on USB (such as a Seeed XIAO ESP32-S3, about $10), SkyHarbor shows drones that broadcast FAA Remote ID over Wi-Fi or Bluetooth. Install it with `sudo python3 /opt/sdr-status/sdr_status.py --setup-drones`.
+- **Set the board up from the Status page:** plug it in and press **Set up as drone receiver** on the new Drones card. It asks first, because this erases whatever program is on the board, and it never does it by itself.
+- **Drones on the map** as their own layer, with ID, type, altitude, height and speed, plus a **DRONE** button in the bar. A drone fades after 15 seconds without a new position and goes after a minute.
+- **Pilot positions are hidden** until you turn on **Show pilot positions** on the Drones card. Until then the map page doesn't receive them at all.
+- **Receive only, local only:** nothing is sent to a drone or to any network. Remote ID isn't verified, range is short, and not every drone broadcasts it, so an empty map doesn't mean no drones.
+- Tested with a simulated receiver; not yet tried with a real board or a real drone.
+
 ## 2.3.0 — 2026-12-22
 
 - **How far you hear.** The 1090, 978 and AIS cards on the Status page show the farthest aircraft or ship **now**, in the **last hour** and **today**, in nautical miles with its direction and name. Handy when you change an antenna or a filter.

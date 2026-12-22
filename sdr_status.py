@@ -15,7 +15,9 @@ import ctypes
 import ctypes.util
 import fcntl
 import glob
+import hashlib
 import html
+import importlib.util
 import json
 import math
 import os
@@ -33,7 +35,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = 8095
-VERSION = "2.3.0"
+VERSION = "2.4.0"
 
 # One entry per dongle, matched by the serial number written to its EEPROM.
 # The installer writes /opt/sdr-status/dongles.json; these are the defaults.
@@ -253,6 +255,200 @@ WantedBy=multi-user.target
           "SkyHarbor's Radio setup page and make it the APRS radio. Then: systemctl restart sdr-status")
 
 
+# ---------------------------------------------------------------- drones -------
+# Optional: receive-only drone Remote ID (set up with --setup-drones). An ESP32-S3 on USB
+# hears drones' Wi-Fi and Bluetooth broadcasts; remoteid.py decodes them. Nothing is sent
+# to a drone or to any network. Remote ID isn't verified: it's what the drone says about itself.
+DRONE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "remoteid.py")
+DRONE_FW = os.path.join(os.path.dirname(os.path.abspath(__file__)), "remoteid-esp32s3.bin")
+DRONE_FILE_SHA = "daddcd4be870778a5f0ec270bd03b7b3073a81607d5a72aee8e9e21e394db4b0"
+DRONE_FW_URL = "https://github.com/WA7JH/pi-skyharbor-feeder/releases/download/remoteid-fw-1.0.0-2/remoteid-esp32s3.bin"
+DRONE_FW_SHA = "eb76369c4208ace7691bcf18a48a9b906dd82802276d945ad7ff94129de98d08"
+DRONE_GROUP_CONF = "/etc/systemd/system/sdr-status.service.d/drones.conf"
+DRONE_PAUSE = "/run/skyharbor/drone-setup"       # exists while the receiver is being set up
+DRONE_KEEP = 60               # seconds a drone stays on the map after it was last heard
+ESP32_USB = ("303a", "1001")  # the ESP32-S3's own USB port (every ESP32-S3 has it, whatever it's used for)
+_drones = {"rx": None, "error": ""}
+
+
+def drones_installed():
+    return os.path.exists(DRONE_FILE)
+
+
+def esp32_boards():
+    """USB ports with an ESP32-S3 on them."""
+    return sorted(os.path.basename(d) for d in glob.glob("/sys/bus/usb/devices/*")
+                  if (read(d + "/idVendor"), read(d + "/idProduct")) == ESP32_USB)
+
+
+def drones_start():
+    if not drones_installed():
+        return
+    try:
+        spec = importlib.util.spec_from_file_location("remoteid", DRONE_FILE)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        rx = mod.Receiver(lambda: {"enabled": not os.path.exists(DRONE_PAUSE),
+                                   "esp32": os.environ.get("SKYHARBOR_DRONE_PORT", "auto"), "wifi": ""})
+        rx.start()
+        _drones["rx"] = rx
+    except Exception as e:            # a bad file must never stop SkyHarbor
+        _drones["error"] = "couldn't start (%s)" % e.__class__.__name__
+
+
+def pilots_shown():
+    return bool(load_settings().get("drone_pilots"))
+
+
+def drone_card():
+    """The Drones card and bar button, or None if drone tracking isn't installed."""
+    if not drones_installed():
+        return None
+    rx, boards = _drones["rx"], esp32_boards()
+    state, detail = rx.state["esp32"] if rx else ("error", _drones["error"] or "not started")
+    paused = os.path.exists(DRONE_PAUSE)
+    heard = rx.snapshot(DRONE_KEEP) if rx else []
+    # A board that's plugged in but not sending Remote ID data either needs its program, or is for something else.
+    blank = state == "error" and "no Remote ID data" in detail
+    if paused:
+        color, label = "amber", "SETTING UP THE RECEIVER"
+    elif state == "ok":
+        color, label = "green", "LISTENING"
+    elif state == "waiting":
+        color, label = "amber", "STARTING"
+    elif blank:
+        color, label = "amber", "RECEIVER NOT SET UP"
+    elif rx and not boards and "SKYHARBOR_DRONE_PORT" not in os.environ:
+        color, label = "red", "UNPLUGGED"
+    else:
+        color, label = "amber", "NOT LISTENING"
+    ages = [time.time() - d["ts"] / 1000 for d in heard]
+    return {"state": color, "label": label, "detail": detail if color != "green" else "", "count": len(heard),
+            "last_age": round(min(ages)) if ages else None, "boards": boards, "pilots": pilots_shown(),
+            "can_flash": blank and not paused and len(boards) == 1 and restart_ready() and os.path.exists(DRONE_FW),
+            "result": drone_result()}
+
+
+def drone_result():
+    r = _load_json(os.path.join(os.path.dirname(DRONE_PAUSE), "drone-result.json"))
+    return r if isinstance(r, dict) and time.time() - r.get("time", 0) < 900 else None
+
+
+def map_drones():
+    rx = _drones["rx"]
+    if not rx:
+        return []
+    now, pilots, out = time.time(), pilots_shown(), []
+    for d in rx.snapshot(DRONE_KEEP):
+        d = {k: d[k] for k in ("id", "idt", "ua", "lat", "lon", "alt", "hgt", "hgtRef", "spd", "trk", "status",
+                               "pilot", "op", "desc", "ts")}
+        d["age"] = max(0, int(now - d.pop("ts") / 1000))
+        if not pilots:                # the page never even receives these unless they're turned on
+            d["pilot"], d["op"] = None, ""
+        out.append(d)
+    return out
+
+
+def _get_checked(url, sha, path):
+    """As root: download a file, and install it only if it's exactly the one expected."""
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        data = r.read(5000000)
+    if hashlib.sha256(data).hexdigest() != sha:
+        raise ValueError("%s isn't the expected file" % os.path.basename(path))
+    with open(path + ".new", "wb") as f:
+        f.write(data)
+    os.chmod(path + ".new", 0o644)
+    os.replace(path + ".new", path)
+
+
+def _file_sha(path):
+    try:
+        with open(path, "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()
+    except OSError:
+        return ""
+
+
+def drone_files():
+    """As root: fetch the decoder and the receiver's program if they're missing or out of date."""
+    if _file_sha(DRONE_FW) != DRONE_FW_SHA:
+        _get_checked(DRONE_FW_URL, DRONE_FW_SHA, DRONE_FW)
+    if _file_sha(DRONE_FILE) != DRONE_FILE_SHA:
+        _get_checked(update_src() + "remoteid.py", DRONE_FILE_SHA, DRONE_FILE)
+
+
+def setup_drones():
+    """sudo python3 sdr_status.py --setup-drones : add receive-only drone Remote ID (needs an ESP32-S3)."""
+    need_root("--setup-drones")
+    print("Installing the ESP32 setup tool...")
+    subprocess.run(["apt-get", "install", "-y", "esptool"], check=True)
+    print("Downloading the drone decoder and the receiver's program...")
+    drone_files()
+    os.makedirs(os.path.dirname(DRONE_GROUP_CONF), exist_ok=True)
+    with open(DRONE_GROUP_CONF, "w") as f:
+        f.write("[Service]\n# lets SkyHarbor read the drone receiver's USB serial port\nSupplementaryGroups=dialout\n")
+    subprocess.run(["systemctl", "daemon-reload"], check=True)
+    subprocess.run(["systemctl", "restart", "sdr-status"], check=True)
+    print("Drone tracking is installed. Plug in the ESP32-S3 by its USB port, then open SkyHarbor's\n"
+          "Status page. If the board is new, press Set up as drone receiver on the Drones card.")
+
+
+DRONE_RE = re.compile(r"skyharbor-drone\.([0-9][0-9.-]{0,30})$")
+
+
+def request_drone_flash(port):
+    card = drone_card()
+    if not card or not card["can_flash"]:
+        return 409, "There's no ESP32-S3 waiting to be set up"
+    if card["boards"] != [port]:
+        return 409, "That board isn't plugged in any more"
+    return _radio_request("skyharbor-drone." + port)
+
+
+def flash_drone(port):
+    """Root helper: put the Remote ID program on the ESP32-S3 on a USB port."""
+    res = {"ok": False, "time": 0}
+    os.makedirs(os.path.dirname(DRONE_PAUSE), mode=0o755, exist_ok=True)
+    try:
+        ttys = glob.glob("/sys/bus/usb/devices/%s/%s:*/tty/tty*" % (port, port))
+        if esp32_boards() != [port] or len(ttys) != 1:
+            res["message"] = "The board changed or was unplugged; nothing was written."
+        elif _file_sha(DRONE_FW) != DRONE_FW_SHA:
+            res["message"] = "The receiver's program is missing or damaged. Run --setup-drones again."
+        else:
+            open(DRONE_PAUSE, "w").close()
+            time.sleep(5)                 # SkyHarbor lets go of the port
+            tool = shutil.which("esptool") or shutil.which("esptool.py") or "esptool"
+            for extra in ([], ["--no-stub"]):      # the second way needs nothing but the chip's own loader
+                try:
+                    r = subprocess.run([tool, "--chip", "esp32s3", "--port", "/dev/" + os.path.basename(ttys[0])] + extra
+                                       + ["write_flash", "0x0", DRONE_FW], capture_output=True, text=True, timeout=130)
+                except subprocess.TimeoutExpired:
+                    r = subprocess.CompletedProcess([], 1, "", "the board stopped answering")
+                res["ok"] = r.returncode == 0 and "Hash of data verified" in r.stdout
+                if res["ok"] or not esp32_boards():
+                    break
+            res["message"] = ("The drone receiver is set up. It starts listening within a few seconds; if not, "
+                              "unplug it and plug it back in." if res["ok"] else "Couldn't write to the board: "
+                              + ((r.stdout + r.stderr).strip().splitlines() or ["no answer"])[-1][:200])
+    except (OSError, subprocess.SubprocessError) as e:
+        res["message"] = "Couldn't write to the board (%s)." % e.__class__.__name__
+    finally:
+        try:
+            os.remove(DRONE_PAUSE)
+        except OSError:
+            pass
+    print("drone receiver:", res["message"])
+    res["time"] = time.time()
+    path = os.path.join(os.path.dirname(DRONE_PAUSE), "drone-result.json")
+    with open(path + ".new", "w") as f:
+        json.dump(res, f)
+    os.chmod(path + ".new", 0o644)
+    os.replace(path + ".new", path)
+    write_radio_result({"kind": "drone", "ok": res["ok"], "message": res["message"], "changed": res["ok"]})
+
+
 def read(path):
     try:
         with open(path) as f:
@@ -335,7 +531,7 @@ def status():
     others = [{"serial": u["eff"] or "(none)", "usb_port": u["usb_port"], "product": u["product"]}
               for u in usb_list() if u["eff"] not in known]
     return {"host": socket.gethostname(), "time": time.strftime("%H:%M:%S"), "version": VERSION,
-            "dongles": cards, "others": others,
+            "dongles": cards, "others": others, "drones": drone_card(),
             "can_restart": restart_ready(), "restartable": restart_labels(),
             "update": _upd["latest"] if update_available() else None}
 
@@ -492,7 +688,7 @@ def map_data():
     return {"time": time.strftime("%H:%M:%S"), "host": socket.gethostname(),
             "station": get_station(), "aircraft": map_aircraft(), "ships": map_ships(),
             "aprs": map_aprs(), "aprs_on": any(d["service"] == APRS_SERVICE for d in DONGLES),
-            "cache": cache_info()}
+            "drones": map_drones(), "drones_on": drones_installed(), "cache": cache_info()}
 
 
 
@@ -799,7 +995,8 @@ window.shBar = function(j) {
   const m = document.getElementById('meta'); if (m) m.textContent = j.host + ' · ' + j.time;
   const ub = document.getElementById('updb'); ub.hidden = !j.update; if (j.update) ub.textContent = 'Update ' + j.update;
   document.getElementById('chips').innerHTML = j.dongles.map(d =>
-    `<a class="chip ${esc(d.state)}" href="/status#r-${esc(d.serial)}" title="${esc(d.name + ' · ' + d.band + ': ' + d.label)}"><i></i>${esc(SHORT[d.service] || d.name)}<span>${d.state === 'red' ? 'unplugged' : d.state === 'amber' ? 'quiet' : rate(d.per_min)}</span></a>`).join('');
+    `<a class="chip ${esc(d.state)}" href="/status#r-${esc(d.serial)}" title="${esc(d.name + ' · ' + d.band + ': ' + d.label)}"><i></i>${esc(SHORT[d.service] || d.name)}<span>${d.state === 'red' ? 'unplugged' : d.state === 'amber' ? 'quiet' : rate(d.per_min)}</span></a>`).join('')
+    + (j.drones ? `<a class="chip ${esc(j.drones.state)}" href="/status#r-drones" title="${esc('Drones: ' + j.drones.label)}"><i></i>DRONE<span>${j.drones.state === 'red' ? 'unplugged' : j.drones.state === 'amber' ? 'not ready' : j.drones.count + ' heard'}</span></a>` : '');
 };
 async function poll() {
   try { const r = await fetch('/status.json', {cache:'no-store'}); window.shBar(await r.json()); } catch (e) {}
@@ -921,13 +1118,20 @@ def restart_helper():
         if n == REBOOT_REQUEST:
             continue                     # handled last, below
         m = LABEL_RE.match(n)
-        if m or n == NUMBER_REQUEST:
+        drone = DRONE_RE.match(n)
+        if m or drone or n == NUMBER_REQUEST:
             held = held or radio_lock(wait=True)     # keep the watchdog away while writing
         if m:
             try:
                 label_dongle(*m.groups())
             except Exception as e:
                 print("label failed: %r" % e)
+            continue
+        if drone:
+            try:
+                flash_drone(drone.group(1))
+            except Exception as e:
+                print("drone receiver setup failed: %r" % e)
             continue
         if n == NUMBER_REQUEST:
             try:
@@ -1481,6 +1685,11 @@ def setup():
                         "/usr/bin/env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "-y", "install", "uhubctl"],
                        capture_output=True, check=False)
         print("installing uhubctl in the background")
+    if drones_installed():               # an update may need a newer decoder
+        try:
+            drone_files()
+        except (OSError, ValueError) as e:
+            print("drone files not updated: %s" % e)
     print("SkyHarbor setup done. Now run:  systemctl restart sdr-status")
 
 
@@ -1753,7 +1962,8 @@ def radios_data():
             "dupes": [{"serial": s or "(none)", "count": n} for s, n in sorted(counts.items()) if n > 1],
             "waiting": sum(1 for u in usb if u["pending"]),
             "suggest": missing[0] if len(new) == 1 and len(missing) == 1 else None,
-            "can_label": restart_ready(), "busy": radio_busy(result), "result": result}
+            "can_label": restart_ready(), "busy": radio_busy(result),
+            "result": result if result and result.get("kind") != "drone" else None}
 
 
 def _radio_request(name):
@@ -2254,7 +2464,8 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:1px;color:var(--dim);m
 .unit{font-size:15px;color:var(--dim);font-weight:400}
 .row{display:flex;justify-content:space-between;padding:6px 0;border-top:1px solid #2c343d;font-size:15px}
 .row span:first-child{color:var(--dim)}
-.row span:last-child{text-align:right}
+.row>span:last-child{text-align:right}
+.row .sw .sub{color:var(--dim);font-size:13px}.row .sw>span{color:var(--txt)}
 .mono{font-family:ui-monospace,Consolas,monospace}
 .acts{display:flex;align-items:center;gap:12px;padding-top:12px;border-top:1px solid #2c343d}
 .rs{background:#283038;color:var(--txt);border:1px solid #3a4654;border-radius:8px;padding:0 16px;min-height:40px;
@@ -2363,11 +2574,35 @@ function renderStatus(){
     <div class="row"><span>USB port</span><span class="mono">${d.usb_port?esc(d.usb_port):'-'}</span></div>
     <div class="row"><span>Service</span><span>${esc(d.service)}: ${esc(d.service_state)}</span></div>
     ${btn ? `<div class="acts">${btn}</div>` : ''}
-   </div></section>`}).join('');
+   </div></section>`}).join('') + droneCard(j.drones);
  j.dongles.forEach(d=>prev[d.serial]=d.per_min);
  document.getElementById('others').innerHTML = j.others.length ? 'Other SDRs detected: ' + j.others.map(x=>`<span class="mono">${esc(x.serial)}</span> on USB ${esc(x.usb_port)}`).join(', ') + ' · <a href="/radios" style="color:var(--link)">Set it up in Radio setup</a>' : '';
  if(!scrolled && location.hash){ scrolled = true; const el = document.getElementById(location.hash.slice(1)); if(el) el.scrollIntoView(); }
 }
+let droneMsg = '';
+function droneCard(d){
+ if(!d) return '';
+ const note = droneMsg || (d.result ? d.result.message : '');
+ return `<section class="card ${d.state}" id="r-drones"><div class="state">${esc(d.label)}</div><div class="body">
+  <div class="title">Drones</div><div class="band">FAA Remote ID, Wi-Fi and Bluetooth, receive only</div>
+  <div class="big">${d.count} <span class="unit">heard in the last minute</span></div>
+  <div class="row"><span>Last position</span><span>${ago(d.last_age)}</span></div>
+  <div class="row"><span>USB port</span><span class="mono">${esc(d.boards.join(', ') || '-')}</span></div>
+  ${d.detail ? `<div class="row"><span>Receiver</span><span>${esc(d.detail)}</span></div>` : ''}
+  <div class="row"><label class="sw"><input type="checkbox" id="dronepilots"${d.pilots ? ' checked' : ''}><span>Show pilot positions<div class="sub">Off by default. Anyone who can open this page will see them.</div></span></label></div>
+  ${d.can_flash ? `<div class="acts"><button type="button" class="rs primary" data-flash="${esc(d.boards[0])}">Set up as drone receiver</button></div>` : ''}
+  ${note ? `<div class="rsmsg" style="padding-top:10px">${esc(note)}</div>` : ''}</div></section>`;
+}
+async function dronePost(body){
+ try{ const r = await fetch('/drones', {method:'POST', headers:{'Content-Type':'application/json','X-SkyHarbor':'restart'}, body:JSON.stringify(body)});
+  droneMsg = (await r.json()).message; }catch(err){ droneMsg = 'Could not reach the Pi'; }
+ tick(); setTimeout(() => { droneMsg = ''; }, 20000);
+}
+document.addEventListener('change', e => { if(e.target.id === 'dronepilots') dronePost({action:'pilots', on:e.target.checked}); });
+document.addEventListener('click', e => {
+ const b = e.target.closest('button[data-flash]'); if(!b) return;
+ if(confirm('Set up the ESP32-S3 on USB port ' + b.dataset.flash + ' as the drone receiver?\n\nThis erases whatever program is on that board now. If you use it for something else, such as a mesh radio, press Cancel.\n\nIt takes about a minute. Don\'t unplug it until it says it\'s done.')) dronePost({action:'flash', port:b.dataset.flash});
+});
 function show(id, on){ document.getElementById(id).style.display = on ? '' : 'none'; }
 const GROUPS = [['all', 'SkyHarbor'], ['air', 'Aircraft'], ['sea', 'Ships']];
 function grouped(items, wrapClass, one){
@@ -2486,7 +2721,7 @@ MAP_PAGE = r"""<!DOCTYPE html>
 <script src="lib/leaflet.js"></script>
 <style>
 :root{--bg:#14181d;--card:#1f252c;--txt:#e8ecf0;--dim:#93a0ad;
---adsb:#4ea3ff;--uat:#e0a020;--ship:#2fc4a8;--fixed:#b48cff;--aprs:#ff6fb5;--red:#d9443a}
+--adsb:#4ea3ff;--uat:#e0a020;--ship:#2fc4a8;--fixed:#b48cff;--aprs:#ff6fb5;--drone:#c6e94c;--red:#d9443a}
 *{box-sizing:border-box}
 html,body{height:100%;margin:0;background:var(--bg);color:var(--txt);
 font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
@@ -2520,6 +2755,7 @@ __BAR__
  <label><input type="checkbox" id="tship" checked><span class="sw" style="background:var(--ship)"></span>Ships<span class="n" id="nship">0</span></label>
  <label><input type="checkbox" id="tfixed"><span class="sw" style="background:var(--fixed)"></span>Buoys &amp; base stations<span class="n" id="nfixed">0</span></label>
  <label id="laprs" hidden><input type="checkbox" id="taprs" checked><span class="sw" style="background:var(--aprs)"></span>APRS stations<span class="n" id="naprs">0</span></label>
+ <label id="ldrone" hidden><input type="checkbox" id="tdrone" checked><span class="sw" style="background:var(--drone)"></span>Drones<span class="n" id="ndrone">0</span></label>
  <label><input type="checkbox" id="tlbl" checked>Labels</label>
  <div id="cache" class="cachel"></div>
 </div>
@@ -2531,8 +2767,8 @@ L.tileLayer('tiles/{z}/{x}/{y}.png', {
   maxZoom: 19,
   attribution:'&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'}).addTo(map);
 const layers = {a1090:L.layerGroup().addTo(map), uat:L.layerGroup().addTo(map),
-  ship:L.layerGroup().addTo(map), fixed:L.layerGroup(), aprs:L.layerGroup().addTo(map)};
-const toggles = {t1090:'a1090', tuat:'uat', tship:'ship', tfixed:'fixed', taprs:'aprs'};
+  ship:L.layerGroup().addTo(map), fixed:L.layerGroup(), aprs:L.layerGroup().addTo(map), drone:L.layerGroup().addTo(map)};
+const toggles = {t1090:'a1090', tuat:'uat', tship:'ship', tfixed:'fixed', taprs:'aprs', tdrone:'drone'};
 for (const [id, k] of Object.entries(toggles)) {
   const el = document.getElementById(id);
   try { const v = localStorage.getItem('sh_'+id); if (v !== null) el.checked = v === '1'; } catch(e) {}
@@ -2551,6 +2787,8 @@ const STILL = c => `<circle cx="12" cy="12" r="5" fill="${c}" stroke="#000" stro
 const FIXED = c => `<path d="M12 6 L18 12 L12 18 L6 12 Z" fill="${c}" stroke="#000" stroke-width=".8"/>`;
 const APRSMOV = c => `<path d="M12 3 L18 19 L12 15.5 L6 19 Z" fill="${c}" stroke="#000" stroke-width=".8"/>`;
 const APRSFIX = c => `<circle cx="12" cy="12" r="6.5" fill="none" stroke="${c}" stroke-width="2.4"/><circle cx="12" cy="12" r="2.6" fill="${c}"/>`;
+const DRONE = c => `<g fill="none" stroke="#000" stroke-width="4"><path d="M7 7 L17 17 M17 7 L7 17"/></g><g fill="none" stroke="${c}" stroke-width="2"><path d="M7 7 L17 17 M17 7 L7 17"/><circle cx="6" cy="6" r="3.4"/><circle cx="18" cy="6" r="3.4"/><circle cx="6" cy="18" r="3.4"/><circle cx="18" cy="18" r="3.4"/></g>`;
+const PILOT = c => `<circle cx="12" cy="8" r="3.6" fill="${c}" stroke="#000" stroke-width=".8"/><path d="M5.5 20 a6.5 6.5 0 0 1 13 0 Z" fill="${c}" stroke="#000" stroke-width=".8"/>`;
 function icon(shape, color, rot, label, lblClass) {
   const svg = `<svg width="24" height="24" viewBox="0 0 24 24" style="transform:rotate(${rot||0}deg)">${shape(color)}</svg>`;
   const lbl = label ? `<span class="lbl ${lblClass||''}">${esc(label)}</span>` : '';
@@ -2583,6 +2821,16 @@ function aprsPopup(p) {
    <span class="pd">Heard ${ago} ago${p.via && p.via !== p.src ? ' via ' + esc(p.via) : ''}</span><br>
    <a href="https://aprs.fi/#!call=a%2F${encodeURIComponent(p.src || p.call)}" target="_blank" rel="noopener">aprs.fi</a>`;
 }
+const PWHAT = {live:'Pilot', takeoff:'Takeoff point', fixed:'Pilot (fixed position)'};
+function dronePopup(d) {
+  const st = {ground:'On the ground', airborne:'Airborne', emergency:'Reports an emergency', 'rid-failure':'Reports a Remote ID fault'}[d.status] || '';
+  return `<div class="pt">${esc(droneName(d))}<span class="tag" style="background:var(--drone)">DRONE</span></div>
+   <div class="pd">${esc([d.ua, d.idt ? d.idt + ' ' + d.id : 'sends no ID'].filter(Boolean).join(' · '))}</div>
+   ${st ? esc(st) + '<br>' : ''}Altitude ${fmt(d.alt,' ft')} (GPS)${d.hgt != null ? ` · ${fmt(d.hgt,' ft')} above ${d.hgtRef === 'ground' ? 'ground' : 'takeoff'}` : ''}<br>
+   Speed ${fmt(d.spd,' kt')} · Track ${fmt(d.trk,'°')}<br>${d.desc ? esc(d.desc) + '<br>' : ''}${d.op ? 'Operator ' + esc(d.op) + '<br>' : ''}
+   <span class="pd">Heard ${d.age} s ago · Remote ID isn't verified</span>`;
+}
+const droneName = d => d.idt ? '…' + d.id.slice(-6) : 'Drone';
 // Keep one marker per object and move it, so open popups stay open.
 const markers = {};
 function upsert(key, layer, ll, ic, popup) {
@@ -2628,6 +2876,14 @@ function render(j) {
       icon(moving ? APRSMOV : APRSFIX, '#ff6fb5', moving ? (p.course || 0) : 0, p.call), aprsPopup(p));
   }
   document.getElementById('naprs').textContent = naprs;
+  document.getElementById('ldrone').hidden = !j.drones_on;
+  for (const d of (j.drones || [])) {
+    upsert('d' + d.id, layers.drone, [d.lat, d.lon], icon(DRONE, d.status === 'emergency' ? '#ff5a4d' : '#c6e94c', 0, droneName(d)), dronePopup(d));
+    markers['d' + d.id].setOpacity(d.age > 15 ? .5 : 1);
+    if (d.pilot) upsert('o' + d.id, layers.drone, [d.pilot.lat, d.pilot.lon], icon(PILOT, '#c6e94c', 0, PWHAT[d.pilot.kind]),
+      `<div class="pt">${esc(PWHAT[d.pilot.kind])}</div><div class="pd">of drone ${esc(droneName(d))}, as the drone reports it</div>`);
+  }
+  document.getElementById('ndrone').textContent = (j.drones || []).length;
   for (const k in markers) if (!markers[k]._seen) { markers[k]._layer.removeLayer(markers[k]); delete markers[k]; }
   document.getElementById('n1090').textContent = n1090;
   document.getElementById('nuat').textContent = nuat;
@@ -2929,7 +3185,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         route = self.path.split("?")[0]
-        if route not in ("/restart", "/update", "/radio"):
+        if route not in ("/restart", "/update", "/radio", "/drones"):
             self.send_error(404)
             return
         # Only SkyHarbor's own page can ask: other sites can't send this header without the
@@ -2948,6 +3204,20 @@ class Handler(BaseHTTPRequestHandler):
                 req = {}
             if route == "/restart":
                 code, msg = request_restart(req.get("service"))
+            elif route == "/drones":
+                if req.get("action") == "flash":
+                    code, msg = request_drone_flash(str(req.get("port")))
+                    msg = "Setting up the receiver. Don't unplug it..." if code == 200 else msg
+                elif req.get("action") == "pilots":
+                    try:
+                        settings = load_settings()
+                        settings["drone_pilots"] = req.get("on") is True
+                        save_settings(settings)
+                        code, msg = 200, "Pilot positions are " + ("shown" if settings["drone_pilots"] else "hidden")
+                    except OSError:
+                        code, msg = 503, "Couldn't save the setting"
+                else:
+                    code, msg = 400, "Unknown request"
             elif route == "/radio":
                 if req.get("action") == "label":
                     code, msg = request_label(str(req.get("job")), str(req.get("port")))
@@ -3028,6 +3298,9 @@ if __name__ == "__main__":
     if "--setup-aprs" in sys.argv:
         setup_aprs()
         sys.exit(0)
+    if "--setup-drones" in sys.argv:
+        setup_drones()
+        sys.exit(0)
     if "--restart-helper" in sys.argv:
         restart_helper()
         sys.exit(0)
@@ -3041,6 +3314,7 @@ if __name__ == "__main__":
     cache_init()
     threading.Thread(target=update_loop, daemon=True).start()
     threading.Thread(target=range_loop, daemon=True).start()
+    drones_start()
     for d in DONGLES:
         threading.Thread(target=aprs_listen if d["service"] == APRS_SERVICE else listen, args=(d,), daemon=True).start()
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()

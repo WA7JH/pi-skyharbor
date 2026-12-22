@@ -132,6 +132,22 @@ If you have a spare dongle and a 2 m antenna, SkyHarbor can show local APRS stat
 
 APRS stations then appear as their own layer on the map, with an APRS card on the Status page.
 
+### Optional: drones (FAA Remote ID)
+
+Most drones that must be registered with the FAA broadcast their ID, position and altitude. With an **ESP32-S3** board on USB (for example a Seeed XIAO ESP32-S3, about $10, and a USB **data** cable), SkyHarbor shows them on its map. It's **receive only and local only**.
+
+1. `sudo python3 /opt/sdr-status/sdr_status.py --setup-drones`
+2. Plug the board into the Pi by its own USB port, with its antenna attached.
+3. Open **Status**. After about 20 seconds the **Drones** card offers **Set up as drone receiver**. Press it and wait about a minute. **This erases whatever program is on the board**, so don't use one that's doing another job, such as a mesh radio.
+
+Good to know:
+
+- **Range is short**, often a few hundred metres, so height and a clear view matter.
+- **No drone on the map doesn't mean no drone.** Some don't have to broadcast, and some don't comply. Wi-Fi Remote ID is heard on channel 6 only.
+- **It isn't verified:** what you see is what the drone says about itself.
+- **Pilot positions are hidden** unless you turn on **Show pilot positions** on the Drones card. Anyone who can open the page can then see them.
+- Plug in only one ESP32-S3. With two, SkyHarbor won't guess which is the receiver.
+
 ### Updates
 
 SkyHarbor can update itself. The **Updates** section at the bottom of the Status page shows your version and the newest one, with **Check now** and **Update now** buttons and a list of what's new. Turn on **Install updates automatically** and it installs new versions by itself (it checks GitHub twice a day). Updates only replace SkyHarbor's own program, never the feeders, and if a new version doesn't start, the previous one is put back automatically.
@@ -157,6 +173,7 @@ Open `http://PI/`, or tap **Map** in the bar. One map shows everything your Pi h
 - **Amber planes marked UAT:** aircraft on 978 MHz.
 - **Teal arrows and dots:** ships (arrows are moving, dots are stopped or moored).
 - **Purple diamonds:** buoys and AIS base stations (off by default).
+- **Pink symbols:** APRS stations, and **lime quadcopters:** drones, if you've added those receivers.
 
 Tap any plane or ship for details and links to ADS-B Exchange, FlightAware or MarineTraffic. The checkboxes hide or show each kind, and your phone remembers your choice. The map only reads what your decoders already publish, so it doesn't change anything you feed.
 
@@ -195,11 +212,12 @@ This project glues together other people's work:
 [fr24feed](https://www.flightradar24.com/share-your-data) (Flightradar24),
 [ADS-B Exchange feed client](https://www.adsbexchange.com/),
 [AIS-catcher](https://github.com/jvde-github/AIS-catcher) (jvde-github),
-[Dire Wolf](https://github.com/wb2osz/direwolf) (WB2OSZ) for the optional APRS receive.
+[Dire Wolf](https://github.com/wb2osz/direwolf) (WB2OSZ) for the optional APRS receive,
+[ESP-IDF and esptool](https://github.com/espressif) (Espressif) for the optional drone receiver.
 The SkyHarbor map uses [Leaflet](https://leafletjs.com/) with the [OpenStreetMap](https://www.openstreetmap.org/copyright) map.
 It downloads each one from its official source at install time. This project isn't affiliated with any of those networks.
 The SkyHarbor logo's letters are drawn from [Space Grotesk](https://github.com/floriankarsten/space-grotesk) (SIL Open Font License).
 
 Pi SkyHarbor Feeder is an independent hobby project. It isn't affiliated with Phoenix Sky Harbor International Airport or with any of the tracking networks above.
 
-Imagined by WA7JH · Built by Claude. MIT license.
+Imagined by WA7JH · Built by Claude. MIT license, except the drone receiver's firmware in `firmware/`, which is GPL v3.
