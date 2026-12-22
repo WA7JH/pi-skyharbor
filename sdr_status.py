@@ -7,29 +7,32 @@ http://<pi-address>:8095/ is the SkyHarbor map (aircraft and ships together), an
 http://<pi-address>:8095/status shows each radio, every local page and your networks,
 with Restart buttons. Uses only the Python standard library.
 
-Run as root once:  python3 sdr_status.py --setup   (sets up the Restart buttons)
+Run as root once:  python3 sdr_status.py --setup   (sets up the Restart buttons and the watchdog)
 """
 import collections
 import csv
 import ctypes
 import ctypes.util
+import fcntl
 import glob
 import html
 import json
 import os
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = 8095
-VERSION = "2.2.0"
+VERSION = "2.2.1"
 
 # One entry per dongle, matched by the serial number written to its EEPROM.
 # The installer writes /opt/sdr-status/dongles.json; these are the defaults.
@@ -782,10 +785,13 @@ def restart_helper():
                 pass
     finally:
         os.close(fd)
+    held = None
     for n in sorted(set(names)):
         if n == REBOOT_REQUEST:
             continue                     # handled last, below
         m = LABEL_RE.match(n)
+        if m or n == NUMBER_REQUEST:
+            held = held or radio_lock(wait=True)     # keep the watchdog away while writing
         if m:
             try:
                 label_dongle(*m.groups())
@@ -815,6 +821,430 @@ def restart_helper():
         subprocess.run(["systemctl", "reboot"], timeout=60)
 
 
+# ---------------------------------------------------------------- watchdog -----
+# Runs as root once a minute from skyharbor-watchdog.timer (set up by --setup).
+# If a radio's USB device disappears it power-cycles the Pi's USB ports and restarts
+# the decoders; if a decoder stops while its radio is plugged in it restarts it.
+# Every event is written to WATCHDOG_LOG with the Pi's power flag and temperature,
+# and can be sent to a phone through ntfy (see WATCHDOG_CONF).
+WATCHDOG_CONF = "/etc/skyharbor-watchdog.conf"
+WATCHDOG_LOG = "/var/log/skyharbor-watchdog.log"
+WATCHDOG_DIR = "/var/lib/skyharbor-watchdog"
+WATCHDOG_STATE = os.path.join(WATCHDOG_DIR, "state.json")
+WATCHDOG_STATUS = os.path.join(WATCHDOG_DIR, "status.json")   # readable by the status page
+WATCHDOG_DEFAULTS = {
+    "ENABLED": "1",            # 0 turns the watchdog off (it still runs, but does nothing)
+    "POWER_CYCLE": "1",        # power-cycle USB when a radio disappears
+    "RESTART_SERVICES": "1",   # restart a decoder that stopped while its radio is plugged in
+    "MISSING_CHECKS": "2",     # checks (minutes) a radio must be gone before acting
+    "POWER_OFF_SECONDS": "20",  # how long USB power stays off
+    "CYCLE_GAP_MINUTES": "10",  # at least this long between power cycles
+    "MAX_CYCLES": "3",         # then stop cycling and just alert, until every radio is back
+    "NO_DATA_MINUTES_1090": "15",  # 1090 plugged in but silent this long: restart dump1090-fa (0 = off)
+    "NTFY_SERVER": "https://ntfy.sh",
+    "NTFY_TOPIC": "",          # empty = no phone alerts
+    "NTFY_TOKEN": "",          # only for a private ntfy server that needs one
+}
+WATCHDOG_CONF_TEXT = """# SkyHarbor watchdog settings. Changes take effect at the next check (within a minute).
+# The watchdog checks the radios once a minute. If one disappears from USB it turns the
+# Pi's USB power off and on again and restarts the decoders. Every event goes to
+# /var/log/skyharbor-watchdog.log and to the Watchdog section of the Status page.
+
+ENABLED=1
+POWER_CYCLE=1
+RESTART_SERVICES=1
+MISSING_CHECKS=2
+POWER_OFF_SECONDS=20
+CYCLE_GAP_MINUTES=10
+MAX_CYCLES=3
+NO_DATA_MINUTES_1090=15
+
+# Phone alerts with ntfy (free): install the ntfy app, subscribe to a topic name that
+# nobody could guess (for example skyharbor-yourcall-x7k2q9), and put it here.
+NTFY_SERVER=https://ntfy.sh
+NTFY_TOPIC=
+NTFY_TOKEN=
+"""
+RADIO_LOCK = "/run/skyharbor/radio.lock"     # held while writing to a dongle or switching USB power
+WATCHDOG_RESTART_GAP = 300        # seconds between restarts of the same decoder
+WATCHDOG_NODATA_GAP = 1800        # seconds between no-data restarts of dump1090-fa
+
+
+def radio_lock(wait):
+    """As root: one program at a time may write to dongles, or restart decoders and switch USB power.
+    Returns the open lock (kept until it's closed or the program ends), or None if it's busy."""
+    os.makedirs(os.path.dirname(RADIO_LOCK), mode=0o755, exist_ok=True)
+    f = open(RADIO_LOCK, "w")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        return f
+    except OSError:
+        f.close()
+        return None
+
+
+def wd_conf():
+    c = dict(WATCHDOG_DEFAULTS)
+    try:
+        with open(WATCHDOG_CONF) as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    c[k.strip()] = v.strip().strip("'\"")
+    except OSError:
+        pass
+    return c
+
+
+def wd_num(c, key):
+    try:
+        return int(float(c.get(key, "")))
+    except ValueError:
+        return int(WATCHDOG_DEFAULTS[key])
+
+
+def pi_health():
+    """The Pi's power/throttle flags and CPU temperature, for the log."""
+    out = {}
+    try:
+        r = subprocess.run(["vcgencmd", "get_throttled"], capture_output=True, text=True, timeout=5)
+        out["throttled"] = r.stdout.strip().split("=")[-1] or "?"
+    except (OSError, subprocess.SubprocessError):
+        out["throttled"] = "?"
+    t = read("/sys/class/thermal/thermal_zone0/temp")
+    out["temp_c"] = round(int(t) / 1000, 1) if t.isdigit() else None
+    return out
+
+
+def wd_log(event, text, health):
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+    hp = "power flag %s, %s C" % (health.get("throttled"), health.get("temp_c"))
+    line = "%s | %s | %s | %s" % (stamp, event, text, hp)
+    print(line)
+    try:
+        with open(WATCHDOG_LOG, "a") as f:
+            f.write(line + "\n")
+        os.chmod(WATCHDOG_LOG, 0o644)
+        if os.path.getsize(WATCHDOG_LOG) > 1000000:     # keep the newest half
+            with open(WATCHDOG_LOG) as f:
+                lines = f.readlines()
+            with open(WATCHDOG_LOG, "w") as f:
+                f.writelines(lines[len(lines) // 2:])
+    except OSError:
+        pass
+
+
+def wd_alert(c, title, text, urgent=False):
+    topic = c.get("NTFY_TOPIC", "")
+    if not topic:
+        return
+    url = c.get("NTFY_SERVER", "https://ntfy.sh").rstrip("/") + "/" + urllib.parse.quote(topic)
+    headers = {"Title": "SkyHarbor %s: %s" % (socket.gethostname(), title),
+               "Priority": "high" if urgent else "default",
+               "Tags": "warning" if urgent else "white_check_mark",
+               "User-Agent": USER_AGENT}
+    if c.get("NTFY_TOKEN"):
+        headers["Authorization"] = "Bearer " + c["NTFY_TOKEN"]
+    try:
+        req = urllib.request.Request(url, data=text.encode(), headers=headers, method="POST")
+        urllib.request.urlopen(req, timeout=10).close()
+    except (OSError, ValueError) as e:
+        print("ntfy alert not sent: %r" % e)
+
+
+def _model():
+    return read("/proc/device-tree/model").rstrip("\x00")
+
+
+def usb_storage_in_use():
+    """True if anything mounted (or swap) lives on a USB drive: cutting USB power would then stop the Pi."""
+    used = set()
+    for mount in ("/", "/boot/firmware", "/boot"):       # the system itself, however it's named in /proc/mounts
+        try:
+            dev = os.stat(mount).st_dev
+        except OSError:
+            continue
+        if "/usb" in os.path.realpath("/sys/dev/block/%d:%d" % (os.major(dev), os.minor(dev))):
+            return True
+    for line in (read("/proc/mounts") + "\n" + read("/proc/swaps")).splitlines():
+        if line.startswith("/dev/"):
+            used.add(os.path.basename(os.path.realpath(line.split()[0])))
+    for blk in glob.glob("/sys/block/*"):
+        if "/usb" not in os.path.realpath(blk):
+            continue
+        name = os.path.basename(blk)
+        parts = {name} | {os.path.basename(p) for p in glob.glob(blk + "/" + name + "*")}
+        if parts & used:
+            return True
+        # LVM, encrypted or RAID volumes sit on top of the drive; if there are any, assume they're in use.
+        if any(os.listdir(h) for h in glob.glob(blk + "/holders") + glob.glob(blk + "/" + name + "*/holders")):
+            return True
+    return False
+
+
+def usb_targets(model, ports):
+    """The uhubctl hubs that cut power to the Pi's own USB sockets, parents first, as argument lists."""
+    if any(m in model for m in ("Pi 4", "Pi 400", "Compute Module 4")):
+        t = [["-l", "2"], ["-l", "1-1"]]             # power only goes off with both the USB 2 and 3 hubs off
+    elif "Pi 5" in model or "Pi 500" in model:
+        # All four sockets share one switch; which hub numbers they are varies, so switch them all.
+        t = [["-l", os.path.basename(h)[3:]] for h in sorted(glob.glob("/sys/bus/usb/devices/usb*"))]
+    elif re.search(r"Pi (2|3|Model B)", model):
+        t = [["-l", "1-1", "-p", "2"]]               # port 2 is all the sockets; port 1 is the wired network
+    else:
+        t = [["-l", "1-1"]]
+    own = {x[1] for x in t} | {"1-1", "1-1.1"}
+    # Radios on an extra hub: ask that hub too. Many can't switch power; then this does nothing.
+    extra = {p.rsplit(".", 1)[0] for p in ports if "." in p} - own
+    return t + [["-l", h] for h in sorted(extra)], extra
+
+
+def _uhubctl(target, action):
+    try:
+        r = subprocess.run(["uhubctl"] + target + ["-a", action], capture_output=True, timeout=20)
+        return r.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def usb_power_cycle(c, ports):
+    """Turn USB power off and on. Returns a short description of what was done."""
+    off = max(5, min(wd_num(c, "POWER_OFF_SECONDS"), 60))
+    targets, extra = usb_targets(_model(), ports)
+    if shutil.which("uhubctl"):
+        def stop(*_):
+            raise SystemExit("stopped")
+        old = signal.signal(signal.SIGTERM, stop)              # so stopping the service still turns power back on
+        try:
+            for t in reversed(targets):
+                _uhubctl(t, "off")
+            time.sleep(off)
+        finally:                                               # never leave the ports off
+            for t in targets:
+                if not _uhubctl(t, "on"):
+                    time.sleep(3)                              # an extra hub may still be waking up
+                    _uhubctl(t, "on")
+            signal.signal(signal.SIGTERM, old)
+        note = "; radios on a hub with its own power supply may have stayed powered" if extra else ""
+        return "USB power off %d s%s" % (off, note)
+    # No uhubctl: make the hub drop and re-find its devices. Not a true power cut.
+    done = []
+    for h in sorted({"1-1"} | extra):
+        p = "/sys/bus/usb/devices/%s/authorized" % h
+        if os.path.exists(p):
+            try:
+                with open(p, "w") as f:
+                    f.write("0")
+                time.sleep(3)
+            finally:
+                with open(p, "w") as f:
+                    f.write("1")
+            done.append(h)
+    return "USB hub reset %s (uhubctl not installed, so no power cut)" % (", ".join(done) or "none")
+
+
+def _svc_state(unit):
+    try:
+        r = subprocess.run(["systemctl", "is-active", unit], capture_output=True, text=True, timeout=15)
+        return r.stdout.strip() or "unknown"
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+
+
+def _svc_enabled(unit):
+    try:
+        r = subprocess.run(["systemctl", "is-enabled", unit], capture_output=True, text=True, timeout=15)
+        return r.stdout.strip() in ("enabled", "enabled-runtime", "static", "alias")
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _restart(unit):
+    r = subprocess.run(["systemctl", "restart", unit], capture_output=True, text=True, timeout=120)
+    return "ok" if r.returncode == 0 else (r.stderr.strip()[-200:] or "failed")
+
+
+def _page_cards():
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:%d/status.json" % PORT, timeout=5) as r:
+            return {d["serial"]: d for d in json.load(r).get("dongles", [])}
+    except (OSError, ValueError, KeyError):
+        return {}
+
+
+def watchdog():
+    """One check (run once a minute as root by skyharbor-watchdog.timer)."""
+    if os.geteuid() != 0:
+        raise SystemExit("Run it as root.")
+    held = radio_lock(wait=False)        # noqa: F841 (kept open until this check ends)
+    if not held:
+        print("a dongle is being set up; skipping this check")
+        return
+    c = wd_conf()
+    os.makedirs(WATCHDOG_DIR, exist_ok=True)
+    os.chmod(WATCHDOG_DIR, 0o755)
+    try:
+        with open(WATCHDOG_STATE) as f:
+            st = json.load(f)
+    except (OSError, ValueError):
+        st = {}
+    st.setdefault("missing", {})      # serial -> {"since": t, "checks": n, "alerted": bool}
+    st.setdefault("ports", {})        # serial -> last USB port seen
+    st.setdefault("restarts", {})     # unit -> time of last restart
+    st.setdefault("cycles", 0)
+    st.setdefault("last_cycle", 0)
+    st.setdefault("gave_up", False)
+    now = time.time()
+    enabled = c.get("ENABLED", "1") == "1"
+    health = None
+
+    def hl():
+        nonlocal health
+        if health is None:
+            health = pi_health()
+        return health
+
+    def label(d):
+        return "%s %s (%s)" % (d.get("name", "radio"), d.get("band", ""), d["serial"])
+
+    def radios():
+        """Plugged-in dongles by serial. A new serial counts before the dongle is replugged."""
+        return {u["eff"]: u for u in usb_list()}
+
+    usb = radios()
+    if enabled:
+        for d in DONGLES:
+            s = d["serial"]
+            if s in usb:
+                st["ports"][s] = usb[s]["usb_port"]
+                m = st["missing"].pop(s, None)
+                if m and m.get("alerted"):
+                    mins = max(1, round((now - m["since"]) / 60))
+                    wd_log("BACK", "%s is back on %s after %d min" % (label(d), usb[s]["usb_port"], mins), hl())
+                    wd_alert(c, "%s radio back" % d.get("name", "radio"),
+                             "%s is back on USB port %s after %d min." % (label(d), usb[s]["usb_port"], mins))
+            else:
+                m = st["missing"].setdefault(s, {"since": now, "checks": 0, "alerted": False})
+                m["checks"] += 1
+
+        need = max(1, wd_num(c, "MISSING_CHECKS"))
+        down = [d for d in DONGLES if st["missing"].get(d["serial"], {}).get("checks", 0) >= need]
+        for d in down:
+            m = st["missing"][d["serial"]]
+            if not m["alerted"]:
+                m["alerted"] = True
+                st["cycles"], st["gave_up"] = 0, False     # a new drop gets its own tries
+                where = st["ports"].get(d["serial"], "unknown port")
+                wd_log("DROPPED", "%s is gone from USB (last seen on %s)" % (label(d), where), hl())
+                wd_alert(c, "%s radio dropped" % d.get("name", "radio"),
+                         "%s is gone from USB (last on port %s). Power flag %s, %s C."
+                         % (label(d), where, hl()["throttled"], hl()["temp_c"]), urgent=True)
+
+        if not down:
+            if st["cycles"] or st["gave_up"]:
+                st["cycles"], st["gave_up"] = 0, False
+        elif c.get("POWER_CYCLE", "1") == "1" and usb_storage_in_use():
+            if not st["gave_up"]:
+                st["gave_up"] = True
+                wd_log("GAVE UP", "This Pi runs from a USB drive, so USB power is never switched; "
+                       "%s needs a hands-on check" % ", ".join(label(d) for d in down), hl())
+        elif c.get("POWER_CYCLE", "1") == "1":
+            gap = wd_num(c, "CYCLE_GAP_MINUTES") * 60
+            if st["cycles"] < wd_num(c, "MAX_CYCLES"):
+                if now - st["last_cycle"] >= gap:
+                    ports = {st["ports"][d["serial"]] for d in down if d["serial"] in st["ports"]}
+                    names = ", ".join(d.get("name", d["serial"]) for d in down)
+                    st["cycles"] += 1
+                    st["last_cycle"] = now
+                    how = usb_power_cycle(c, ports)
+                    time.sleep(15)
+                    usb = radios()
+                    back = [d for d in down if d["serial"] in usb]
+                    wd_log("POWER CYCLE", "try %d for %s: %s; back: %s" % (
+                        st["cycles"], names, how, ", ".join(d.get("name", "") for d in back) or "none"), hl())
+                    # Every radio lost power, so every decoder with a radio restarts.
+                    for d in DONGLES:
+                        if d["serial"] in usb and d.get("service") and _svc_enabled(d["service"]):
+                            res = _restart(d["service"])
+                            st["restarts"][d["service"]] = time.time()
+                            wd_log("RESTART", "%s after the power cycle: %s" % (d["service"], res), hl())
+            elif not st["gave_up"]:
+                st["gave_up"] = True
+                names = ", ".join(label(d) for d in down)
+                wd_log("GAVE UP", "%s still gone after %d power cycles; needs a hands-on check "
+                       "(stick, cable, connector, or USB power)" % (names, st["cycles"]), hl())
+                wd_alert(c, "radio still down", "%s is still gone after %d USB power cycles. "
+                         "It needs a hands-on check." % (names, st["cycles"]), urgent=True)
+
+        if c.get("RESTART_SERVICES", "1") == "1":
+            cards = None
+            for d in DONGLES:
+                unit = d.get("service")
+                if not unit or d["serial"] not in usb or usb[d["serial"]]["pending"] or not _svc_enabled(unit):
+                    continue
+                if now - st["restarts"].get(unit, 0) < WATCHDOG_RESTART_GAP:
+                    continue
+                state = _svc_state(unit)
+                if state in ("inactive", "failed"):
+                    res = _restart(unit)
+                    st["restarts"][unit] = time.time()
+                    wd_log("RESTART", "%s was %s with its radio plugged in: %s" % (unit, state, res), hl())
+                    continue
+                limit = wd_num(c, "NO_DATA_MINUTES_1090") * 60
+                if unit == "dump1090-fa" and limit > 0 and state == "active":
+                    if cards is None:
+                        cards = _page_cards()
+                    card = cards.get(d["serial"])
+                    age = card.get("last_age") if card else None
+                    if age is not None and age >= limit and now - st["restarts"].get(unit + ":nodata", 0) >= WATCHDOG_NODATA_GAP:
+                        res = _restart(unit)
+                        st["restarts"][unit] = st["restarts"][unit + ":nodata"] = time.time()
+                        wd_log("RESTART", "%s heard nothing for %d min with its radio plugged in: %s"
+                               % (unit, age // 60, res), hl())
+
+    with open(WATCHDOG_STATE + ".new", "w") as f:
+        json.dump(st, f)
+    os.replace(WATCHDOG_STATE + ".new", WATCHDOG_STATE)
+    summary = {"enabled": enabled, "last_run": time.time(), "alerts": bool(c.get("NTFY_TOPIC")),
+               "power_cycle": c.get("POWER_CYCLE", "1") == "1", "uhubctl": bool(shutil.which("uhubctl")),
+               "missing": sorted(s for s, m in st["missing"].items() if m.get("alerted")),
+               "cycles": st["cycles"], "gave_up": st["gave_up"]}
+    with open(WATCHDOG_STATUS + ".new", "w") as f:
+        json.dump(summary, f)
+    os.chmod(WATCHDOG_STATUS + ".new", 0o644)
+    os.replace(WATCHDOG_STATUS + ".new", WATCHDOG_STATUS)
+
+
+def watchdog_info():
+    """For the status page (runs unprivileged): the watchdog's summary and newest events."""
+    try:
+        with open(WATCHDOG_STATUS) as f:
+            info = json.load(f)
+        info["installed"] = True
+        info["last_ago"] = round(time.time() - info.get("last_run", 0))
+    except (OSError, ValueError):
+        info = {"installed": False}
+    events = []
+    try:
+        with open(WATCHDOG_LOG, "rb") as f:
+            f.seek(0, 2)
+            start = max(0, f.tell() - 8000)
+            f.seek(start)
+            lines = f.read().decode("utf-8", "replace").splitlines()
+            if start:
+                lines = lines[1:]          # the first line may be cut in half
+        for line in reversed(lines[-8:]):
+            parts = [p.strip() for p in line.split("|")]
+            if len(parts) >= 3:
+                events.append({"time": parts[0], "event": parts[1], "text": parts[2],
+                               "health": parts[3] if len(parts) > 3 else ""})
+    except OSError:
+        pass
+    info["events"] = events
+    return info
+
+
 SETUP_FILES = {
     "/etc/systemd/system/skyharbor-restart.service": """[Unit]
 Description=SkyHarbor restart buttons (restarts only the SkyHarbor feeder services)
@@ -841,6 +1271,31 @@ RuntimeDirectoryMode=0755
 # /var/lib/sdr-status: SkyHarbor's settings (automatic updates on or off)
 StateDirectory=sdr-status
 """,
+    # Watchdog: checks the radios once a minute (see watchdog() above).
+    "/etc/systemd/system/skyharbor-watchdog.service": """[Unit]
+Description=SkyHarbor watchdog (power-cycles USB and restarts decoders when a radio drops)
+After=sdr-status.service
+
+[Service]
+Type=oneshot
+TimeoutStartSec=600
+ExecStart=/usr/bin/python3 /opt/sdr-status/sdr_status.py --watchdog
+""",
+    "/etc/systemd/system/skyharbor-watchdog.timer": """[Unit]
+Description=Run the SkyHarbor watchdog every minute
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=60s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target
+""",
+    # Keep the system log across reboots, so what happened before a reboot can still be read.
+    "/etc/systemd/journald.conf.d/skyharbor-persistent.conf": "[Journal]\nStorage=persistent\nSystemMaxUse=200M\n",
+    # Hardware watchdog: the Pi reboots itself if it locks up completely (after the next reboot).
+    "/etc/systemd/system.conf.d/skyharbor-hw-watchdog.conf": "[Manager]\nRuntimeWatchdogSec=15s\n",
     # Stop Linux's TV-tuner driver grabbing the radios at boot (takes effect after a reboot).
     "/etc/modprobe.d/skyharbor-rtl-blacklist.conf": """blacklist dvb_usb_rtl28xxu
 blacklist rtl2832
@@ -879,6 +1334,22 @@ def setup():
         pass
     subprocess.run(["systemctl", "daemon-reload"], check=True)
     subprocess.run(["systemctl", "enable", "--now", "skyharbor-restart.path"], check=True)
+    # Watchdog settings: written once, never overwritten (they hold your ntfy topic).
+    if not os.path.exists(WATCHDOG_CONF):
+        with open(WATCHDOG_CONF, "w") as f:
+            f.write(WATCHDOG_CONF_TEXT)
+        print("wrote", WATCHDOG_CONF)
+    os.chmod(WATCHDOG_CONF, 0o600)
+    os.makedirs(WATCHDOG_DIR, exist_ok=True)
+    os.chmod(WATCHDOG_DIR, 0o755)
+    subprocess.run(["systemctl", "enable", "--now", "skyharbor-watchdog.timer"], check=False)
+    subprocess.run(["systemctl", "restart", "systemd-journald"], check=False)
+    # uhubctl switches USB power; install it in the background so setup doesn't wait on apt.
+    if not shutil.which("uhubctl"):
+        subprocess.run(["systemd-run", "--no-block", "--unit", "skyharbor-uhubctl-install",
+                        "/usr/bin/env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "-y", "install", "uhubctl"],
+                       capture_output=True, check=False)
+        print("installing uhubctl in the background")
     print("SkyHarbor setup done. Now run:  systemctl restart sdr-status")
 
 
@@ -1700,6 +2171,8 @@ __BAR__
 <h2 style="display:flex;justify-content:space-between;align-items:baseline;gap:12px">Radios <a href="/radios" style="text-transform:none;letter-spacing:0;font-size:14px;color:var(--link);text-decoration:none">Radio setup &rsaquo;</a></h2>
 <main id="cards"></main>
 <div id="others"></div>
+<h2 id="watchdog">Watchdog</h2>
+<div class="list" id="wd"></div>
 <h2 id="pagesh">Pages on this Pi</h2>
 <div id="pages"></div>
 <h2 id="netsh">Your networks</h2>
@@ -1841,7 +2314,26 @@ async function tick(){
 async function tickHome(){
  try{const r=await fetch('/home.json',{cache:'no-store'}); H = await r.json(); renderHome();}catch(e){}
 }
-tick(); setInterval(tick,2000); tickHome(); setInterval(tickHome,10000); tickUpd(); setInterval(tickUpd,15000);
+const WD_DOT = {'DROPPED':' down', 'GAVE UP':' down', 'POWER CYCLE':' amber', 'RESTART':' amber', 'BACK':''};
+function renderWd(w){
+ const el = document.getElementById('wd');
+ if(!w.installed){ el.innerHTML = `<div class="item"><span class="dot amber"></span><div class="grow">Not set up yet
+   <div class="sub">In a terminal run <code>sudo python3 /opt/sdr-status/sdr_status.py --setup</code></div></div></div>`; return; }
+ const fresh = w.last_ago < 180, on = w.enabled && fresh;
+ const bits = [w.enabled ? 'Checks the radios every minute' : 'Turned off in /etc/skyharbor-watchdog.conf',
+  'last check ' + ago(w.last_ago), w.alerts ? 'phone alerts on' : 'phone alerts off (set NTFY_TOPIC)'];
+ if(w.enabled && !w.uhubctl) bits.push('uhubctl not installed yet, so it can only reset USB, not switch its power');
+ if(w.gave_up) bits.push('stopped power-cycling after ' + w.cycles + ' tries: a radio needs a hands-on check');
+ let h = `<div class="item"><span class="dot${on ? (w.missing.length ? ' down' : '') : ' amber'}"></span>
+   <div class="grow">${on ? (w.missing.length ? 'A radio is missing' : 'All radios present') : (w.enabled ? 'Not running' : 'Off')}
+   <div class="sub">${esc(bits.join(' · '))}</div></div></div>`;
+ h += w.events.length ? w.events.map(e => `<div class="item"><span class="dot${WD_DOT[e.event] ?? ''}"></span>
+   <div class="grow">${esc(e.event)}: ${esc(e.text)}<div class="sub">${esc(e.time)} · ${esc(e.health)}</div></div></div>`).join('')
+  : '<div class="item"><div class="grow sub">No events yet. Drops, power cycles and restarts will be listed here.</div></div>';
+ el.innerHTML = h;
+}
+async function tickWd(){ try{ renderWd(await (await fetch('/watchdog.json', {cache:'no-store'})).json()); }catch(e){} }
+tick(); setInterval(tick,2000); tickHome(); setInterval(tickHome,10000); tickUpd(); setInterval(tickUpd,15000); tickWd(); setInterval(tickWd,15000);
 </script></body></html>"""
 
 
@@ -2235,6 +2727,9 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path.split("?")[0] in ("/radios", "/radios/"):
             body = page(RADIOS_PAGE, "status").encode()
             ctype = "text/html; charset=utf-8"
+        elif self.path.split("?")[0] == "/watchdog.json":
+            body = json.dumps(watchdog_info()).encode()
+            ctype = "application/json"
         elif self.path.split("?")[0] == "/update.json":
             body = json.dumps(update_info()).encode()
             ctype = "application/json"
@@ -2377,10 +2872,12 @@ if __name__ == "__main__":
         sys.exit(0)
     if "--number-radios" in sys.argv:
         need_root("--number-radios")
+        held = radio_lock(wait=True)
         print(number_radios()["message"])
         sys.exit(0)
     if "--assign-radios" in sys.argv:
         need_root("--assign-radios")
+        held = radio_lock(wait=True)
         try:
             sys.exit(assign_radios(sys.argv[sys.argv.index("--assign-radios") + 1:]))
         except (EOFError, KeyboardInterrupt):
@@ -2393,6 +2890,9 @@ if __name__ == "__main__":
         sys.exit(0)
     if "--restart-helper" in sys.argv:
         restart_helper()
+        sys.exit(0)
+    if "--watchdog" in sys.argv:
+        watchdog()
         sys.exit(0)
     try:
         os.makedirs(RESTART_DIR, exist_ok=True)   # only works when systemd gave us /run/sdr-status

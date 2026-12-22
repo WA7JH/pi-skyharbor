@@ -2,6 +2,16 @@
 
 All notable changes to Pi SkyHarbor Feeder (formerly pi-sdr-feeder). Newest first.
 
+## 2.2.1 — 2026-12-22
+
+- **The watchdog is back.** Version 2.0.0 was built from an older copy and left out everything 1.10.0 added, so 2.0.0, 2.1.0 and 2.2.0 have no watchdog, no phone alerts and no Watchdog section. This release restores all of it. If you had it set up, your settings and ntfy topic are still in `/etc/skyharbor-watchdog.conf` and are used again.
+- It now watches the **APRS** radio too.
+- It waits while Radio setup or the installer is writing to a dongle, so it can't restart a decoder or cut the power partway through.
+- **A Pi that runs from a USB drive never has its USB power switched**, because that would stop the Pi.
+- **Raspberry Pi 2 and 3:** only the USB sockets are switched, so a wired network connection stays up. **Raspberry Pi 5:** its USB sockets are switched too.
+- If the watchdog had given up on one dead radio and a different one drops, it tries again for the new one.
+- On a hub with its own power supply, the watchdog can only reconnect the dongles, not cut their power. The event list says so.
+
 ## 2.2.0 — 2026-12-22
 
 - **Plug in every dongle at once**, on a powered USB hub if you like, even if they all came with the same serial number (new ones are often all `00000001`). SkyHarbor now tells dongles apart by USB port instead of by serial.
@@ -27,6 +37,20 @@ All notable changes to Pi SkyHarbor Feeder (formerly pi-sdr-feeder). Newest firs
 - Safe by design: it only labels a dongle that isn't labelled yet, refuses while two dongles share a serial or the job already has a radio, and re-checks everything before writing. As with the Restart buttons, the page only passes the request to SkyHarbor's small root service.
 - A job labelled for the first time (for example adding UAT 978) gets its own card on the Status page automatically.
 - "Other SDRs detected" on the Status page links to Radio setup.
+
+## 1.10.0 — 2026-12-21
+
+- **Watchdog.** Once a minute SkyHarbor checks that every radio is still on USB and its decoder is running.
+  - **A radio drops off USB** (missing for 2 checks in a row): it turns the Pi's USB power off for 20 seconds, back on, and restarts every decoder. It waits at least 10 minutes between tries and stops after 3, then tells you the radio needs a hands-on check. It starts again once every radio is back.
+  - **A decoder stops** while its radio is plugged in: it restarts that decoder (at most every 5 minutes).
+  - **The 1090 radio goes silent** for 15 minutes while plugged in: it restarts dump1090-fa (at most every 30 minutes).
+  - **Every event is logged** with the time, the Pi's power flag (`vcgencmd get_throttled`) and its temperature, in `/var/log/skyharbor-watchdog.log` and in a new **Watchdog** section on the Status page. That shows whether drops line up with power dips, heat or cold nights.
+  - **Phone alerts** through ntfy (free) when a radio drops, comes back, or needs a hands-on check. Put your topic in `/etc/skyharbor-watchdog.conf`; the installer asks for it.
+  - Settings are in `/etc/skyharbor-watchdog.conf` (`ENABLED=0` turns it off). Setup never overwrites that file.
+- **System log kept across reboots** (journald `Storage=persistent`, up to 200 MB), so what happened before a reboot can still be read with `journalctl -b -1`.
+- **Hardware watchdog:** the Pi reboots itself if it locks up completely (`RuntimeWatchdogSec=15s`; takes effect after the next reboot).
+- **uhubctl** is installed so the Pi can switch its USB power. On a Pi 4 all four ports are switched together, and a reboot alone doesn't cut USB power, which is why a stuck radio can stay stuck through a reboot.
+- Updating from 1.9.x: press **Update now** on the Status page. The update runs the setup that turns the watchdog on.
 
 ## 1.9.2 — 2026-12-17
 

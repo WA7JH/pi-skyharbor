@@ -17,7 +17,7 @@
 # =============================================================================
 set -u
 
-SKYHARBOR_VERSION=2.2.0
+SKYHARBOR_VERSION=2.2.1
 
 LOG=/var/log/pi-sdr-feeder.log
 STATE=/etc/pi-sdr-feeder.conf
@@ -150,6 +150,12 @@ if [ "$DO_AIS" = y ]; then
   ask AIS_KEY "aiscatcher.org sharing key (optional)" "${AIS_KEY:-}"
 fi
 [ "$DO_ADSB" = y ] || [ "$DO_AIS" = y ] || die "Nothing selected."
+echo
+echo "  Phone alerts (optional): SkyHarbor's watchdog can tell your phone when a radio drops."
+echo "  Install the free ntfy app, subscribe to a topic name nobody could guess"
+echo "  (e.g. skyharbor-yourcall-x7k2q9), and enter it here. Leave blank for no alerts."
+ask NTFY_TOPIC "ntfy topic (optional)" "${NTFY_TOPIC:-}"
+NTFY_TOPIC="${NTFY_TOPIC//[^A-Za-z0-9_-]/}"
 
 cat > "$STATE" <<EOF
 LAT='$LAT'
@@ -163,6 +169,7 @@ DO_ADSBX='$DO_ADSBX'
 DO_AIS='$DO_AIS'
 FR24_KEY='${FR24_KEY:-}'
 AIS_KEY='${AIS_KEY:-}'
+NTFY_TOPIC='${NTFY_TOPIC:-}'
 EOF
 chmod 600 "$STATE"
 ok "Answers saved (re-running the installer will offer them as defaults)."
@@ -171,7 +178,7 @@ ok "Answers saved (re-running the installer will offer them as defaults)."
 say "Step 2 of 7: updating the system (this can take a while)"
 run apt-get update || die "apt update failed."
 run env DEBIAN_FRONTEND=noninteractive apt-get -y full-upgrade || warn "Upgrade had problems; continuing."
-run env DEBIAN_FRONTEND=noninteractive apt-get -y install rtl-sdr curl wget python3 ca-certificates \
+run env DEBIAN_FRONTEND=noninteractive apt-get -y install rtl-sdr curl wget python3 ca-certificates uhubctl \
   || die "Could not install base packages."
 ok "System up to date."
 
@@ -188,6 +195,8 @@ curl -fsSL -o "$SDR_STATUS" \
 # Linux's TV-tuner driver grabs RTL-SDRs that are plugged in; keep it away from them.
 printf 'blacklist %s\n' dvb_usb_rtl28xxu rtl2832 rtl2830 rtl2832_sdr > /etc/modprobe.d/skyharbor-rtl-blacklist.conf
 for m in rtl2832_sdr dvb_usb_rtl28xxu rtl2832 rtl2830; do modprobe -r "$m" >/dev/null 2>&1; done
+# On a re-run, keep the watchdog away while dongles are unplugged (the setup in step 6 turns it back on).
+systemctl stop skyharbor-watchdog.timer skyharbor-watchdog.service >/dev/null 2>&1
 # Before stopping anything: a radio that's already doing its job keeps its serial.
 python3 "$SDR_STATUS" --number-radios >> "$LOG" 2>&1
 for s in dump1090-fa ais-catcher fr24feed; do systemctl stop "$s" >/dev/null 2>&1; done
@@ -363,7 +372,13 @@ if getent group aiscatcher >/dev/null 2>&1; then
 fi
 # Restart buttons on the status page: a small root service that restarts only the
 # SkyHarbor feeder services when the page asks (see sdr_status.py --setup).
-python3 /opt/sdr-status/sdr_status.py --setup >/dev/null || warn "Restart buttons could not be set up."
+# The same setup turns on the watchdog: once a minute it checks every radio, power-cycles
+# USB if one drops off, restarts stopped decoders, and logs it all.
+python3 /opt/sdr-status/sdr_status.py --setup >/dev/null || warn "Restart buttons and watchdog could not be set up."
+if [ -f /etc/skyharbor-watchdog.conf ]; then
+  sed -i "s/^NTFY_TOPIC=.*/NTFY_TOPIC=${NTFY_TOPIC:-}/" /etc/skyharbor-watchdog.conf
+  [ -n "${NTFY_TOPIC:-}" ] && ok "Watchdog phone alerts go to ntfy topic $NTFY_TOPIC."
+fi
 systemctl daemon-reload
 systemctl enable sdr-status >/dev/null 2>&1; systemctl restart sdr-status
 ok "SkyHarbor map and status page on port 8095."
@@ -418,6 +433,11 @@ if [ "$DO_AIS" = y ]; then
   else echo "  aiscatcher.org: sharing anonymously. Register at https://www.aiscatcher.org/addstation"
        echo "                  and run this installer again to add your key."; fi
 fi
+echo
+echo "WATCHDOG"
+echo "  Checks the radios every minute and power-cycles USB if one drops."
+echo "  Events: Status page, Watchdog section, and /var/log/skyharbor-watchdog.log"
+echo "  Settings (phone alerts etc.): /etc/skyharbor-watchdog.conf"
 echo
 echo "Keep this file. It is saved at $SUMMARY"
 } | tee "$SUMMARY"
