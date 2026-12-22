@@ -2,19 +2,13 @@
 
 All notable changes to Pi SkyHarbor Feeder (formerly pi-sdr-feeder). Newest first.
 
-## 1.10.0 — 2026-12-21
+## 2.0.0 — 2026-12-22
 
-- **Watchdog.** Once a minute SkyHarbor checks that every radio is still on USB and its decoder is running.
-  - **A radio drops off USB** (missing for 2 checks in a row): it turns the Pi's USB power off for 20 seconds, back on, and restarts every decoder. It waits at least 10 minutes between tries and stops after 3, then tells you the radio needs a hands-on check. It starts again once every radio is back.
-  - **A decoder stops** while its radio is plugged in: it restarts that decoder (at most every 5 minutes).
-  - **The 1090 radio goes silent** for 15 minutes while plugged in: it restarts dump1090-fa (at most every 30 minutes).
-  - **Every event is logged** with the time, the Pi's power flag (`vcgencmd get_throttled`) and its temperature, in `/var/log/skyharbor-watchdog.log` and in a new **Watchdog** section on the Status page. That shows whether drops line up with power dips, heat or cold nights.
-  - **Phone alerts** through ntfy (free) when a radio drops, comes back, or needs a hands-on check. Put your topic in `/etc/skyharbor-watchdog.conf`; the installer asks for it.
-  - Settings are in `/etc/skyharbor-watchdog.conf` (`ENABLED=0` turns it off). Setup never overwrites that file.
-- **System log kept across reboots** (journald `Storage=persistent`, up to 200 MB), so what happened before a reboot can still be read with `journalctl -b -1`.
-- **Hardware watchdog:** the Pi reboots itself if it locks up completely (`RuntimeWatchdogSec=15s`; takes effect after the next reboot).
-- **uhubctl** is installed so the Pi can switch its USB power. On a Pi 4 all four ports are switched together, and a reboot alone doesn't cut USB power, which is why a stuck radio can stay stuck through a reboot.
-- Updating from 1.9.x: press **Update now** on the Status page. The update runs the setup that turns the watchdog on.
+- **Radio setup page** (`http://PI:8095/radios`, linked from the Status page and the Pages menu): replace or add a dongle without the command line. It lists every RTL-SDR the Pi sees with its job, serial, USB port and state, and highlights a new, unlabelled one. When a job has lost its radio, it suggests the new dongle is the replacement.
+- **One click to label it** for Aircraft 1090, UAT 978 or Ships AIS. SkyHarbor explains what it will do and asks first, then pauses that job's program, writes the serial number, and starts the program again. A checklist shows when to unplug and replug the dongle, with a **Reboot the Pi instead** button for receivers that are hard to reach.
+- Safe by design: it only labels a dongle that isn't labelled yet, refuses while two dongles share a serial or the job already has a radio, and re-checks everything before writing. As with the Restart buttons, the page only passes the request to SkyHarbor's small root service.
+- A job labelled for the first time (for example adding UAT 978) gets its own card on the Status page automatically.
+- "Other SDRs detected" on the Status page links to Radio setup.
 
 ## 1.9.2 — 2026-12-17
 

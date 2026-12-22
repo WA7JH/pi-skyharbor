@@ -115,20 +115,13 @@ Tap **Status** in the bar, or open `http://PI:8095/status`. Bookmark it on your 
 
 **Restart buttons.** Each radio card and each network has a **Restart** button for its program (dump1090-fa, dump978-fa, AIS-catcher, fr24feed, piaware or the ADS-B Exchange feeder). It asks first, and each one can be restarted once every 30 seconds. The page can't do anything else: a small service on the Pi restarts only those programs. Anyone on your home network who can open the page can press them, so don't open port 8095 to the internet. If you installed before version 1.9.0, set the Restart and Update buttons up once with `sudo python3 /opt/sdr-status/sdr_status.py --setup` and then `sudo systemctl restart sdr-status`.
 
+### Radio setup: replacing or adding a dongle
+
+Open **Status → Radio setup** (or `http://PI:8095/radios`). Plug in the new dongle and it appears, highlighted, with buttons to make it the **Aircraft 1090**, **UAT 978** or **Ships AIS** radio. SkyHarbor asks first, writes the dongle's serial number, then tells you to unplug it and plug it back in (or offers to reboot the Pi). It only labels a dongle that isn't labelled yet, and won't while two dongles share a serial.
+
 ### Updates
 
 SkyHarbor can update itself. The **Updates** section at the bottom of the Status page shows your version and the newest one, with **Check now** and **Update now** buttons and a list of what's new. Turn on **Install updates automatically** and it installs new versions by itself (it checks GitHub twice a day). Updates only replace SkyHarbor's own program, never the feeders, and if a new version doesn't start, the previous one is put back automatically.
-
-### Watchdog
-
-SkyHarbor checks every radio once a minute. If one drops off USB, it turns the Pi's USB power off for 20 seconds and back on, then restarts the decoders. That's usually what a stuck radio needs, and on a Pi 4 a reboot doesn't do it, because the USB ports stay powered through a reboot. It also restarts a decoder that has stopped while its radio is still plugged in.
-
-- It waits 10 minutes between power cycles and stops after 3 tries. Then it tells you the radio needs a hands-on check: the stick, its cable, or USB power.
-- Every drop, power cycle and restart is listed in the **Watchdog** section of the Status page and in `/var/log/skyharbor-watchdog.log`, with the Pi's temperature and power flag at that moment.
-- **Phone alerts:** install the free ntfy app, subscribe to a topic name nobody could guess, and put it after `NTFY_TOPIC=` in `/etc/skyharbor-watchdog.conf`. No restart needed.
-- Turn it off with `ENABLED=0` in the same file.
-
-If the same radio keeps dropping, or several drop together, the usual cause is power: the Pi 4 shares about 1.2 A across all its USB ports, and an amplified stick or an LNA powered through the coax can push it over. A **powered USB hub** is the fix. Also check that stick's coax and connectors for water.
 
 ### The SkyHarbor map
 
@@ -154,7 +147,6 @@ Running the installer again is safe. It offers your previous answers as defaults
 | Problem | Try |
 |---|---|
 | "Expected exactly 1 dongle" during labelling | Make sure only the one dongle is plugged in, then run the installer again. |
-| Radios keep dropping and coming back | See the Watchdog section of the Status page for when. Several radios dropping at once usually means USB power: use a powered USB hub, and check the coax and LNA of the radio that drops first. |
 | A card on the status page stays red | That dongle isn't detected. Reseat the USB cable or try another port. A powered USB hub helps on a Pi 3. |
 | Amber "no signal" for aircraft | Check the antenna connection. Aircraft are almost always in range, so this usually means a cable or antenna problem. |
 | Amber "no signal" for ships | Normal if you're far from water or it's quiet. AIS traffic comes in bursts. |

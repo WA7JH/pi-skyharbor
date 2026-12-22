@@ -21,12 +21,11 @@ import subprocess
 import threading
 import time
 import urllib.error
-import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = 8095
-VERSION = "1.10.0"
+VERSION = "2.0.0"
 
 # One entry per dongle, matched by the serial number written to its EEPROM.
 # The installer writes /opt/sdr-status/dongles.json; these are the defaults.
@@ -521,7 +520,7 @@ async function fill() {
   try {
     const j = await (await fetch('/home.json', {cache:'no-store'})).json();
     const item = p => `<a role="menuitem" href="/view/${esc(p.id)}"${V && V.id === p.id ? ' class="sel" aria-current="page"' : ''}><i class="pgdot${p.up ? '' : ' down'}"></i>${esc(p.title)}</a>`;
-    menu.innerHTML = [['air', 'Aircraft'], ['sea', 'Ships'], ['all', 'Other']].map(([k, label]) => {
+    menu.innerHTML = '<span class="pghd">SkyHarbor</span><a role="menuitem" href="/radios"><i class="pgdot"></i>Radio setup</a>' + [['air', 'Aircraft'], ['sea', 'Ships'], ['all', 'Other']].map(([k, label]) => {
         const xs = j.pages.filter(p => p.wrap && (p.kind || 'all') === k);
         return xs.length ? `<span class="pghd">${label}</span>` + xs.map(item).join('') : '';
       }).join('')
@@ -626,6 +625,15 @@ def restart_helper():
     finally:
         os.close(fd)
     for n in sorted(set(names)):
+        if n == REBOOT_REQUEST:
+            continue                     # handled last, below
+        m = LABEL_RE.match(n)
+        if m:
+            try:
+                label_dongle(*m.groups())
+            except Exception as e:
+                print("label failed: %r" % e)
+            continue
         if n == UPDATE_REQUEST:
             try:
                 install_update()
@@ -638,351 +646,9 @@ def restart_helper():
         for unit in RESTARTABLE[n][0]:
             r = subprocess.run(["systemctl", "restart", unit + ".service"], capture_output=True, text=True, timeout=120)
             print("restart %s: %s" % (unit, "ok" if r.returncode == 0 else (r.stderr.strip() or "failed")))
-
-
-# ---------------------------------------------------------------- watchdog -----
-# Runs as root once a minute from skyharbor-watchdog.timer (set up by --setup).
-# If a radio's USB device disappears it power-cycles the Pi's USB ports and restarts
-# the decoders; if a decoder stops while its radio is plugged in it restarts it.
-# Every event is written to WATCHDOG_LOG with the Pi's power flag and temperature,
-# and can be sent to a phone through ntfy (see WATCHDOG_CONF).
-WATCHDOG_CONF = "/etc/skyharbor-watchdog.conf"
-WATCHDOG_LOG = "/var/log/skyharbor-watchdog.log"
-WATCHDOG_DIR = "/var/lib/skyharbor-watchdog"
-WATCHDOG_STATE = os.path.join(WATCHDOG_DIR, "state.json")
-WATCHDOG_STATUS = os.path.join(WATCHDOG_DIR, "status.json")   # readable by the status page
-WATCHDOG_DEFAULTS = {
-    "ENABLED": "1",            # 0 turns the watchdog off (it still runs, but does nothing)
-    "POWER_CYCLE": "1",        # power-cycle USB when a radio disappears
-    "RESTART_SERVICES": "1",   # restart a decoder that stopped while its radio is plugged in
-    "MISSING_CHECKS": "2",     # checks (minutes) a radio must be gone before acting
-    "POWER_OFF_SECONDS": "20",  # how long USB power stays off
-    "CYCLE_GAP_MINUTES": "10",  # at least this long between power cycles
-    "MAX_CYCLES": "3",         # then stop cycling and just alert, until every radio is back
-    "NO_DATA_MINUTES_1090": "15",  # 1090 plugged in but silent this long: restart dump1090-fa (0 = off)
-    "NTFY_SERVER": "https://ntfy.sh",
-    "NTFY_TOPIC": "",          # empty = no phone alerts
-    "NTFY_TOKEN": "",          # only for a private ntfy server that needs one
-}
-WATCHDOG_CONF_TEXT = """# SkyHarbor watchdog settings. Changes take effect at the next check (within a minute).
-# The watchdog checks the radios once a minute. If one disappears from USB it turns the
-# Pi's USB power off and on again and restarts the decoders. Every event goes to
-# /var/log/skyharbor-watchdog.log and to the Watchdog section of the Status page.
-
-ENABLED=1
-POWER_CYCLE=1
-RESTART_SERVICES=1
-MISSING_CHECKS=2
-POWER_OFF_SECONDS=20
-CYCLE_GAP_MINUTES=10
-MAX_CYCLES=3
-NO_DATA_MINUTES_1090=15
-
-# Phone alerts with ntfy (free): install the ntfy app, subscribe to a topic name that
-# nobody could guess (for example skyharbor-yourcall-x7k2q9), and put it here.
-NTFY_SERVER=https://ntfy.sh
-NTFY_TOPIC=
-NTFY_TOKEN=
-"""
-WATCHDOG_RESTART_GAP = 300        # seconds between restarts of the same decoder
-WATCHDOG_NODATA_GAP = 1800        # seconds between no-data restarts of dump1090-fa
-
-
-def wd_conf():
-    c = dict(WATCHDOG_DEFAULTS)
-    try:
-        with open(WATCHDOG_CONF) as f:
-            for line in f:
-                line = line.strip()
-                if line and not line.startswith("#") and "=" in line:
-                    k, v = line.split("=", 1)
-                    c[k.strip()] = v.strip().strip("'\"")
-    except OSError:
-        pass
-    return c
-
-
-def _num(c, key):
-    try:
-        return int(float(c.get(key, "")))
-    except ValueError:
-        return int(WATCHDOG_DEFAULTS[key])
-
-
-def pi_health():
-    """The Pi's power/throttle flags and CPU temperature, for the log."""
-    out = {}
-    try:
-        r = subprocess.run(["vcgencmd", "get_throttled"], capture_output=True, text=True, timeout=5)
-        out["throttled"] = r.stdout.strip().split("=")[-1] or "?"
-    except (OSError, subprocess.SubprocessError):
-        out["throttled"] = "?"
-    t = read("/sys/class/thermal/thermal_zone0/temp")
-    out["temp_c"] = round(int(t) / 1000, 1) if t.isdigit() else None
-    return out
-
-
-def wd_log(event, text, health):
-    stamp = time.strftime("%Y-%m-%d %H:%M:%S")
-    hp = "power flag %s, %s C" % (health.get("throttled"), health.get("temp_c"))
-    line = "%s | %s | %s | %s" % (stamp, event, text, hp)
-    print(line)
-    try:
-        with open(WATCHDOG_LOG, "a") as f:
-            f.write(line + "\n")
-        os.chmod(WATCHDOG_LOG, 0o644)
-        if os.path.getsize(WATCHDOG_LOG) > 1000000:     # keep the newest half
-            with open(WATCHDOG_LOG) as f:
-                lines = f.readlines()
-            with open(WATCHDOG_LOG, "w") as f:
-                f.writelines(lines[len(lines) // 2:])
-    except OSError:
-        pass
-
-
-def wd_alert(c, title, text, urgent=False):
-    topic = c.get("NTFY_TOPIC", "")
-    if not topic:
-        return
-    url = c.get("NTFY_SERVER", "https://ntfy.sh").rstrip("/") + "/" + urllib.parse.quote(topic)
-    headers = {"Title": "SkyHarbor %s: %s" % (socket.gethostname(), title),
-               "Priority": "high" if urgent else "default",
-               "Tags": "warning" if urgent else "white_check_mark",
-               "User-Agent": USER_AGENT}
-    if c.get("NTFY_TOKEN"):
-        headers["Authorization"] = "Bearer " + c["NTFY_TOKEN"]
-    try:
-        req = urllib.request.Request(url, data=text.encode(), headers=headers, method="POST")
-        urllib.request.urlopen(req, timeout=10).close()
-    except (OSError, ValueError) as e:
-        print("ntfy alert not sent: %r" % e)
-
-
-def _model():
-    return read("/proc/device-tree/model").rstrip("\x00")
-
-
-def usb_power_cycle(c, hubs):
-    """Turn USB power off and on. Returns a short description of what was done."""
-    off = max(5, min(_num(c, "POWER_OFF_SECONDS"), 120))
-    model = _model()
-    hubs = set(hubs)
-    if any(m in model for m in ("Pi 4", "Pi 400", "Compute Module 4")):
-        hubs |= {"1-1", "2"}     # Pi 4: VBUS only goes off with both the USB 2 and USB 3 hub off
-    if not hubs:
-        hubs = {"1-1"}
-    if shutil.which("uhubctl"):
-        order = sorted(hubs, key=lambda h: (h != "2", h))      # USB 3 side off first, on last
-        try:
-            for h in reversed(order):
-                subprocess.run(["uhubctl", "-l", h, "-a", "off"], capture_output=True, timeout=30)
-            time.sleep(off)
-        finally:                                               # never leave the ports off
-            for h in order:
-                subprocess.run(["uhubctl", "-l", h, "-a", "on"], capture_output=True, timeout=30)
-        return "USB power off %d s (hubs %s)" % (off, ", ".join(order))
-    # No uhubctl: make the hub drop and re-find its devices. Not a true power cut.
-    done = []
-    for h in sorted(hubs):
-        p = "/sys/bus/usb/devices/%s/authorized" % h
-        if os.path.exists(p):
-            try:
-                with open(p, "w") as f:
-                    f.write("0")
-                time.sleep(3)
-            finally:
-                with open(p, "w") as f:
-                    f.write("1")
-            done.append(h)
-    return "USB hub reset %s (uhubctl not installed, so no power cut)" % (", ".join(done) or "none")
-
-
-def _svc_state(unit):
-    try:
-        r = subprocess.run(["systemctl", "is-active", unit], capture_output=True, text=True, timeout=15)
-        return r.stdout.strip() or "unknown"
-    except (OSError, subprocess.SubprocessError):
-        return "unknown"
-
-
-def _svc_enabled(unit):
-    try:
-        r = subprocess.run(["systemctl", "is-enabled", unit], capture_output=True, text=True, timeout=15)
-        return r.stdout.strip() in ("enabled", "enabled-runtime", "static", "alias")
-    except (OSError, subprocess.SubprocessError):
-        return False
-
-
-def _restart(unit):
-    r = subprocess.run(["systemctl", "restart", unit], capture_output=True, text=True, timeout=120)
-    return "ok" if r.returncode == 0 else (r.stderr.strip()[-200:] or "failed")
-
-
-def _page_cards():
-    try:
-        with urllib.request.urlopen("http://127.0.0.1:%d/status.json" % PORT, timeout=5) as r:
-            return {d["serial"]: d for d in json.load(r).get("dongles", [])}
-    except (OSError, ValueError, KeyError):
-        return {}
-
-
-def watchdog():
-    """One check (run once a minute as root by skyharbor-watchdog.timer)."""
-    if os.geteuid() != 0:
-        raise SystemExit("Run it as root.")
-    c = wd_conf()
-    os.makedirs(WATCHDOG_DIR, exist_ok=True)
-    os.chmod(WATCHDOG_DIR, 0o755)
-    try:
-        with open(WATCHDOG_STATE) as f:
-            st = json.load(f)
-    except (OSError, ValueError):
-        st = {}
-    st.setdefault("missing", {})      # serial -> {"since": t, "checks": n, "alerted": bool}
-    st.setdefault("ports", {})        # serial -> last USB port seen
-    st.setdefault("restarts", {})     # unit -> time of last restart
-    st.setdefault("cycles", 0)
-    st.setdefault("last_cycle", 0)
-    st.setdefault("gave_up", False)
-    now = time.time()
-    enabled = c.get("ENABLED", "1") == "1"
-    health = None
-
-    def hl():
-        nonlocal health
-        if health is None:
-            health = pi_health()
-        return health
-
-    def label(d):
-        return "%s %s (%s)" % (d.get("name", "radio"), d.get("band", ""), d["serial"])
-
-    usb = usb_dongles()
-    if enabled:
-        for d in DONGLES:
-            s = d["serial"]
-            if s in usb:
-                st["ports"][s] = usb[s]["usb_port"]
-                m = st["missing"].pop(s, None)
-                if m and m.get("alerted"):
-                    mins = max(1, round((now - m["since"]) / 60))
-                    wd_log("BACK", "%s is back on %s after %d min" % (label(d), usb[s]["usb_port"], mins), hl())
-                    wd_alert(c, "%s radio back" % d.get("name", "radio"),
-                             "%s is back on USB port %s after %d min." % (label(d), usb[s]["usb_port"], mins))
-            else:
-                m = st["missing"].setdefault(s, {"since": now, "checks": 0, "alerted": False})
-                m["checks"] += 1
-
-        need = max(1, _num(c, "MISSING_CHECKS"))
-        down = [d for d in DONGLES if st["missing"].get(d["serial"], {}).get("checks", 0) >= need]
-        for d in down:
-            m = st["missing"][d["serial"]]
-            if not m["alerted"]:
-                m["alerted"] = True
-                where = st["ports"].get(d["serial"], "unknown port")
-                wd_log("DROPPED", "%s is gone from USB (last seen on %s)" % (label(d), where), hl())
-                wd_alert(c, "%s radio dropped" % d.get("name", "radio"),
-                         "%s is gone from USB (last on port %s). Power flag %s, %s C."
-                         % (label(d), where, hl()["throttled"], hl()["temp_c"]), urgent=True)
-
-        if not down:
-            if st["cycles"] or st["gave_up"]:
-                st["cycles"], st["gave_up"] = 0, False
-        elif c.get("POWER_CYCLE", "1") == "1":
-            gap = _num(c, "CYCLE_GAP_MINUTES") * 60
-            if st["cycles"] < _num(c, "MAX_CYCLES"):
-                if now - st["last_cycle"] >= gap:
-                    hubs = {st["ports"][d["serial"]].rsplit(".", 1)[0]
-                            for d in down if "." in st["ports"].get(d["serial"], "")}
-                    names = ", ".join(d.get("name", d["serial"]) for d in down)
-                    st["cycles"] += 1
-                    st["last_cycle"] = now
-                    how = usb_power_cycle(c, hubs)
-                    time.sleep(15)
-                    usb = usb_dongles()
-                    back = [d for d in down if d["serial"] in usb]
-                    wd_log("POWER CYCLE", "try %d for %s: %s; back: %s" % (
-                        st["cycles"], names, how, ", ".join(d.get("name", "") for d in back) or "none"), hl())
-                    # Every radio lost power, so every decoder with a radio restarts.
-                    for d in DONGLES:
-                        if d["serial"] in usb and d.get("service"):
-                            res = _restart(d["service"])
-                            st["restarts"][d["service"]] = time.time()
-                            wd_log("RESTART", "%s after the power cycle: %s" % (d["service"], res), hl())
-            elif not st["gave_up"]:
-                st["gave_up"] = True
-                names = ", ".join(label(d) for d in down)
-                wd_log("GAVE UP", "%s still gone after %d power cycles; needs a hands-on check "
-                       "(stick, cable, connector, or USB power)" % (names, st["cycles"]), hl())
-                wd_alert(c, "radio still down", "%s is still gone after %d USB power cycles. "
-                         "It needs a hands-on check." % (names, st["cycles"]), urgent=True)
-
-        if c.get("RESTART_SERVICES", "1") == "1":
-            cards = None
-            for d in DONGLES:
-                unit = d.get("service")
-                if not unit or d["serial"] not in usb or not _svc_enabled(unit):
-                    continue
-                if now - st["restarts"].get(unit, 0) < WATCHDOG_RESTART_GAP:
-                    continue
-                state = _svc_state(unit)
-                if state in ("inactive", "failed"):
-                    res = _restart(unit)
-                    st["restarts"][unit] = time.time()
-                    wd_log("RESTART", "%s was %s with its radio plugged in: %s" % (unit, state, res), hl())
-                    continue
-                limit = _num(c, "NO_DATA_MINUTES_1090") * 60
-                if unit == "dump1090-fa" and limit > 0 and state == "active":
-                    if cards is None:
-                        cards = _page_cards()
-                    card = cards.get(d["serial"])
-                    age = card.get("last_age") if card else None
-                    if age is not None and age >= limit and now - st["restarts"].get(unit + ":nodata", 0) >= WATCHDOG_NODATA_GAP:
-                        res = _restart(unit)
-                        st["restarts"][unit] = st["restarts"][unit + ":nodata"] = time.time()
-                        wd_log("RESTART", "%s heard nothing for %d min with its radio plugged in: %s"
-                               % (unit, age // 60, res), hl())
-
-    with open(WATCHDOG_STATE + ".new", "w") as f:
-        json.dump(st, f)
-    os.replace(WATCHDOG_STATE + ".new", WATCHDOG_STATE)
-    summary = {"enabled": enabled, "last_run": time.time(), "alerts": bool(c.get("NTFY_TOPIC")),
-               "power_cycle": c.get("POWER_CYCLE", "1") == "1", "uhubctl": bool(shutil.which("uhubctl")),
-               "missing": sorted(s for s, m in st["missing"].items() if m.get("alerted")),
-               "cycles": st["cycles"], "gave_up": st["gave_up"]}
-    with open(WATCHDOG_STATUS + ".new", "w") as f:
-        json.dump(summary, f)
-    os.chmod(WATCHDOG_STATUS + ".new", 0o644)
-    os.replace(WATCHDOG_STATUS + ".new", WATCHDOG_STATUS)
-
-
-def watchdog_info():
-    """For the status page (runs unprivileged): the watchdog's summary and newest events."""
-    try:
-        with open(WATCHDOG_STATUS) as f:
-            info = json.load(f)
-        info["installed"] = True
-        info["last_ago"] = round(time.time() - info.get("last_run", 0))
-    except (OSError, ValueError):
-        info = {"installed": False}
-    events = []
-    try:
-        with open(WATCHDOG_LOG, "rb") as f:
-            f.seek(0, 2)
-            start = max(0, f.tell() - 8000)
-            f.seek(start)
-            lines = f.read().decode("utf-8", "replace").splitlines()
-            if start:
-                lines = lines[1:]          # the first line may be cut in half
-        for line in reversed(lines[-8:]):
-            parts = [p.strip() for p in line.split("|")]
-            if len(parts) >= 3:
-                events.append({"time": parts[0], "event": parts[1], "text": parts[2],
-                               "health": parts[3] if len(parts) > 3 else ""})
-    except OSError:
-        pass
-    info["events"] = events
-    return info
+    if REBOOT_REQUEST in names:
+        print("reboot requested from the Radio setup page")
+        subprocess.run(["systemctl", "reboot"], timeout=60)
 
 
 SETUP_FILES = {
@@ -1011,31 +677,6 @@ RuntimeDirectoryMode=0755
 # /var/lib/sdr-status: SkyHarbor's settings (automatic updates on or off)
 StateDirectory=sdr-status
 """,
-    # Watchdog: checks the radios once a minute (see watchdog() above).
-    "/etc/systemd/system/skyharbor-watchdog.service": """[Unit]
-Description=SkyHarbor watchdog (power-cycles USB and restarts decoders when a radio drops)
-After=sdr-status.service
-
-[Service]
-Type=oneshot
-TimeoutStartSec=300
-ExecStart=/usr/bin/python3 /opt/sdr-status/sdr_status.py --watchdog
-""",
-    "/etc/systemd/system/skyharbor-watchdog.timer": """[Unit]
-Description=Run the SkyHarbor watchdog every minute
-
-[Timer]
-OnBootSec=2min
-OnUnitInactiveSec=60s
-AccuracySec=5s
-
-[Install]
-WantedBy=timers.target
-""",
-    # Keep the system log across reboots, so what happened before a reboot can still be read.
-    "/etc/systemd/journald.conf.d/skyharbor-persistent.conf": "[Journal]\nStorage=persistent\nSystemMaxUse=200M\n",
-    # Hardware watchdog: the Pi reboots itself if it locks up completely (after the next reboot).
-    "/etc/systemd/system.conf.d/skyharbor-hw-watchdog.conf": "[Manager]\nRuntimeWatchdogSec=15s\n",
     # Stop Linux's TV-tuner driver grabbing the radios at boot (takes effect after a reboot).
     "/etc/modprobe.d/skyharbor-rtl-blacklist.conf": """blacklist dvb_usb_rtl28xxu
 blacklist rtl2832
@@ -1074,22 +715,6 @@ def setup():
         pass
     subprocess.run(["systemctl", "daemon-reload"], check=True)
     subprocess.run(["systemctl", "enable", "--now", "skyharbor-restart.path"], check=True)
-    # Watchdog settings: written once, never overwritten (they hold your ntfy topic).
-    if not os.path.exists(WATCHDOG_CONF):
-        with open(WATCHDOG_CONF, "w") as f:
-            f.write(WATCHDOG_CONF_TEXT)
-        print("wrote", WATCHDOG_CONF)
-    os.chmod(WATCHDOG_CONF, 0o600)
-    os.makedirs(WATCHDOG_DIR, exist_ok=True)
-    os.chmod(WATCHDOG_DIR, 0o755)
-    subprocess.run(["systemctl", "enable", "--now", "skyharbor-watchdog.timer"], check=False)
-    subprocess.run(["systemctl", "restart", "systemd-journald"], check=False)
-    # uhubctl switches USB power; install it in the background so setup doesn't wait on apt.
-    if not shutil.which("uhubctl"):
-        subprocess.run(["systemd-run", "--no-block", "--unit", "skyharbor-uhubctl-install",
-                        "/usr/bin/env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "-y", "install", "uhubctl"],
-                       capture_output=True, check=False)
-        print("installing uhubctl in the background")
     print("SkyHarbor setup done. Now run:  systemctl restart sdr-status")
 
 
@@ -1243,6 +868,184 @@ def install_update():
     print("update: %s didn't start, putting %s back" % (m.group(1), VERSION))
     shutil.copy2(bak, INSTALLED_FILE)
     subprocess.run(["systemctl", "restart", "sdr-status"], timeout=60)
+
+
+# ---------------------------------------------------------------- radio setup --
+# The Radio setup page labels a new dongle for a job by writing SkyHarbor's serial
+# number to it. Like the Restart buttons, the page only leaves a request; the root
+# helper checks it again and does the writing.
+DONGLES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dongles.json")
+JOBS = [
+    {"id": "1090", "title": "Aircraft · 1090 MHz", "entry": {
+        "serial": "00001090", "name": "ADS-B", "band": "1090 MHz", "service": "dump1090-fa",
+        "feed_port": 30003, "quiet_after": 30, "aircraft_json": "/run/dump1090-fa/aircraft.json"}},
+    {"id": "978", "title": "UAT · 978 MHz", "entry": {
+        "serial": "00000978", "name": "UAT", "band": "978 MHz", "service": "dump978-fa",
+        "feed_port": 30978, "quiet_after": 120, "aircraft_json": "/run/skyaware978/aircraft.json"}},
+    {"id": "ais", "title": "Ships · AIS 162 MHz", "entry": {
+        "serial": "00000162", "name": "AIS", "band": "162 MHz marine VHF", "service": "ais-catcher",
+        "feed_port": 10110, "quiet_after": 180, "aircraft_json": None}},
+]
+LABEL_RE = re.compile(r"skyharbor-label\.(1090|978|ais)\.([0-9][0-9.-]{0,30})\.([0-9A-Za-z]{1,16}|none)$")
+REBOOT_REQUEST = "skyharbor-reboot"
+RADIO_RESULT = "radio-result.json"
+_radio = {"requested": 0.0}
+
+
+def job_serial(job):
+    """The serial this Pi uses for a job: from dongles.json if set there, else SkyHarbor's default."""
+    for d in DONGLES:
+        if d.get("service") == job["entry"]["service"]:
+            return d["serial"]
+    return job["entry"]["serial"]
+
+
+def usb_list():
+    """Every RTL-SDR on the USB bus, as a list (two can share a serial)."""
+    out = []
+    for dev in sorted(glob.glob("/sys/bus/usb/devices/*")):
+        if (read(dev + "/idVendor"), read(dev + "/idProduct")) in RTL_IDS:
+            out.append({"serial": read(dev + "/serial") or "", "usb_port": os.path.basename(dev),
+                        "product": read(dev + "/product") or "RTL-SDR"})
+    return out
+
+
+def radios_data():
+    usb = usb_list()
+    counts = collections.Counter(u["serial"] for u in usb)
+    cards = {c["service"]: c for c in status()["dongles"]}
+    jobs, job_serials = [], set()
+    for j in JOBS:
+        s = job_serial(j)
+        job_serials.add(s)
+        configured = any(d.get("service") == j["entry"]["service"] for d in DONGLES)
+        dev = next((u for u in usb if u["serial"] == s), None)
+        c = cards.get(j["entry"]["service"])
+        jobs.append({"id": j["id"], "title": j["title"], "serial": s, "service": j["entry"]["service"],
+                     "configured": configured, "usb_port": dev["usb_port"] if dev else None,
+                     "product": dev["product"] if dev else None,
+                     "state": c["state"] if c else ("amber" if dev else "red"),
+                     "label": c["label"] if c else ("PLUGGED IN" if dev else "NOT PLUGGED IN")})
+    new = [u for u in usb if u["serial"] not in job_serials]
+    missing = [j["id"] for j in jobs if j["configured"] and not j["usb_port"]]
+    result = None
+    try:
+        with open(os.path.join(RUN_DIR, RADIO_RESULT)) as f:
+            result = json.load(f)
+        if time.time() - result.get("time", 0) > 1800:
+            result = None
+    except (OSError, ValueError):
+        pass
+    return {"jobs": jobs, "new": new, "dupes": sorted(s or "(none)" for s, n in counts.items() if n > 1),
+            "suggest": missing[0] if len(new) == 1 and len(missing) == 1 else None,
+            "can_label": restart_ready(), "busy": time.time() - _radio["requested"] < 60, "result": result}
+
+
+def request_label(job_id, port):
+    if not restart_ready():
+        return 503, "Radio setup isn't set up on this Pi yet"
+    job = next((j for j in JOBS if j["id"] == job_id), None)
+    usb = usb_list()
+    dev = next((u for u in usb if u["usb_port"] == port), None)
+    if not job or not dev or not re.fullmatch(r"[0-9][0-9.-]{0,30}", port):
+        return 400, "That dongle isn't plugged in any more"
+    serial = dev["serial"]
+    if serial in {job_serial(j) for j in JOBS}:
+        return 409, "That dongle is already labelled for a job"
+    if sum(1 for u in usb if u["serial"] == serial) > 1:
+        return 409, "Two dongles share serial %s. Unplug one, then label the other." % (serial or "(none)")
+    if any(u["serial"] == job_serial(job) for u in usb):
+        return 409, "%s already has a radio plugged in. Unplug it first." % job["title"]
+    if not re.fullmatch(r"[0-9A-Za-z]{0,16}", serial):
+        return 409, "That dongle's serial has unusual characters; label it with the installer instead"
+    with lock:
+        if time.time() - _radio["requested"] < 60:
+            return 429, "A label is already being written"
+        _radio["requested"] = time.time()
+    name = "skyharbor-label.%s.%s.%s" % (job["id"], port, serial or "none")
+    try:
+        open(os.path.join(RESTART_DIR, name), "w").close()
+    except OSError:
+        return 503, "Couldn't pass the request on"
+    return 200, "Writing the label"
+
+
+def request_reboot():
+    if not restart_ready():
+        return 503, "Radio setup isn't set up on this Pi yet"
+    try:
+        open(os.path.join(RESTART_DIR, REBOOT_REQUEST), "w").close()
+    except OSError:
+        return 503, "Couldn't pass the request on"
+    return 200, "Rebooting. SkyHarbor is back in about two minutes."
+
+
+def _rtl_index(serial):
+    """rtl_eeprom's device number for the one dongle with this serial, or None."""
+    r = subprocess.run(["rtl_test", "-t"], capture_output=True, text=True, timeout=20)
+    hits = [m.group(1) for m in re.finditer(r"^\s*(\d+):.*SN:\s*(\S*)\s*$", r.stdout + r.stderr, re.M)
+            if m.group(2) == serial]
+    return hits[0] if len(hits) == 1 else None
+
+
+def label_dongle(job_id, port, old_serial):
+    """Root helper: write a job's serial to the dongle on a USB port."""
+    old = "" if old_serial == "none" else old_serial
+    job = next(j for j in JOBS if j["id"] == job_id)
+    new = job_serial(job)
+    res = {"time": time.time(), "job": job_id, "title": job["title"], "port": port, "serial": new, "ok": False}
+    usb = usb_list()
+    dev = next((u for u in usb if u["usb_port"] == port), None)
+    if not dev or dev["serial"] != old:
+        res["message"] = "The dongle on USB port %s changed or was unplugged; nothing was written." % port
+    elif any(u["serial"] == new for u in usb):
+        res["message"] = "Another dongle already has serial %s; nothing was written." % new
+    else:
+        idx = _rtl_index(old)
+        if idx is None:
+            res["message"] = "Couldn't single out that dongle (is its serial shared?); nothing was written."
+        else:
+            svc = job["entry"]["service"]
+            subprocess.run(["systemctl", "stop", svc], capture_output=True, timeout=60)
+            r = subprocess.run(["rtl_eeprom", "-d", idx, "-s", new], input="y\n", capture_output=True,
+                               text=True, timeout=60)
+            out = r.stdout + r.stderr
+            if r.returncode == 0 and "success" in out.lower():
+                res.update(ok=True, message="Labelled as %s (serial %s)." % (job["title"], new))
+            else:
+                res["message"] = "rtl_eeprom couldn't write the label: " + (out.strip().splitlines() or ["no output"])[-1]
+            subprocess.run(["systemctl", "start", svc], capture_output=True, timeout=60)
+    print("label:", res["message"])
+    added = False
+    if res["ok"]:                                   # give the job a status card if it hasn't got one
+        try:
+            with open(DONGLES_FILE) as f:
+                cfg = json.load(f)
+        except (OSError, ValueError):
+            cfg = [dict(d) for d in DONGLES]
+        if not any(d.get("service") == job["entry"]["service"] for d in cfg):
+            cfg.append(dict(job["entry"]))
+            with open(DONGLES_FILE, "w") as f:
+                json.dump(cfg, f, indent=2)
+            added = True
+    if added:
+        subprocess.run(["systemctl", "restart", "sdr-status"], timeout=60)
+        time.sleep(4)
+    # /run/sdr-status belongs to the page's unprivileged user, so never follow a link there.
+    try:
+        dfd = os.open("/run/sdr-status", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            try:
+                os.unlink(RADIO_RESULT, dir_fd=dfd)
+            except FileNotFoundError:
+                pass
+            fd = os.open(RADIO_RESULT, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=dfd)
+            with os.fdopen(fd, "w") as f:
+                json.dump(res, f)
+        finally:
+            os.close(dfd)
+    except OSError:
+        pass
 
 
 # ---------------------------------------------------------------- home --------
@@ -1462,11 +1265,9 @@ footer{padding:22px 16px 20px;color:var(--dim);font-size:12px}
 </style></head><body>
 __BAR__
 <div id="err">Lost contact with the Pi - retrying...</div>
-<h2>Radios</h2>
+<h2 style="display:flex;justify-content:space-between;align-items:baseline;gap:12px">Radios <a href="/radios" style="text-transform:none;letter-spacing:0;font-size:14px;color:var(--link);text-decoration:none">Radio setup &rsaquo;</a></h2>
 <main id="cards"></main>
 <div id="others"></div>
-<h2 id="watchdog">Watchdog</h2>
-<div class="list" id="wd"></div>
 <h2 id="pagesh">Pages on this Pi</h2>
 <div id="pages"></div>
 <h2 id="netsh">Your networks</h2>
@@ -1518,7 +1319,7 @@ function renderStatus(){
     ${btn ? `<div class="acts">${btn}</div>` : ''}
    </div></section>`}).join('');
  j.dongles.forEach(d=>prev[d.serial]=d.per_min);
- document.getElementById('others').innerHTML = j.others.length ? 'Other SDRs detected: ' + j.others.map(x=>`<span class="mono">${esc(x.serial)}</span> on USB ${esc(x.usb_port)}`).join(', ') : '';
+ document.getElementById('others').innerHTML = j.others.length ? 'Other SDRs detected: ' + j.others.map(x=>`<span class="mono">${esc(x.serial)}</span> on USB ${esc(x.usb_port)}`).join(', ') + ' · <a href="/radios" style="color:var(--link)">Set it up in Radio setup</a>' : '';
  if(!scrolled && location.hash){ scrolled = true; const el = document.getElementById(location.hash.slice(1)); if(el) el.scrollIntoView(); }
 }
 function show(id, on){ document.getElementById(id).style.display = on ? '' : 'none'; }
@@ -1607,26 +1408,7 @@ async function tick(){
 async function tickHome(){
  try{const r=await fetch('/home.json',{cache:'no-store'}); H = await r.json(); renderHome();}catch(e){}
 }
-const WD_DOT = {'DROPPED':' down', 'GAVE UP':' down', 'POWER CYCLE':' amber', 'RESTART':' amber', 'BACK':''};
-function renderWd(w){
- const el = document.getElementById('wd');
- if(!w.installed){ el.innerHTML = `<div class="item"><span class="dot amber"></span><div class="grow">Not set up yet
-   <div class="sub">In a terminal run <code>sudo python3 /opt/sdr-status/sdr_status.py --setup</code></div></div></div>`; return; }
- const fresh = w.last_ago < 180, on = w.enabled && fresh;
- const bits = [w.enabled ? 'Checks the radios every minute' : 'Turned off in /etc/skyharbor-watchdog.conf',
-  'last check ' + ago(w.last_ago), w.alerts ? 'phone alerts on' : 'phone alerts off (set NTFY_TOPIC)'];
- if(w.enabled && !w.uhubctl) bits.push('uhubctl not installed yet, so it can only reset USB, not switch its power');
- if(w.gave_up) bits.push('stopped power-cycling after ' + w.cycles + ' tries: a radio needs a hands-on check');
- let h = `<div class="item"><span class="dot${on ? (w.missing.length ? ' down' : '') : ' amber'}"></span>
-   <div class="grow">${on ? (w.missing.length ? 'A radio is missing' : 'All radios present') : (w.enabled ? 'Not running' : 'Off')}
-   <div class="sub">${esc(bits.join(' · '))}</div></div></div>`;
- h += w.events.length ? w.events.map(e => `<div class="item"><span class="dot${WD_DOT[e.event] ?? ''}"></span>
-   <div class="grow">${esc(e.event)}: ${esc(e.text)}<div class="sub">${esc(e.time)} · ${esc(e.health)}</div></div></div>`).join('')
-  : '<div class="item"><div class="grow sub">No events yet. Drops, power cycles and restarts will be listed here.</div></div>';
- el.innerHTML = h;
-}
-async function tickWd(){ try{ renderWd(await (await fetch('/watchdog.json', {cache:'no-store'})).json()); }catch(e){} }
-tick(); setInterval(tick,2000); tickHome(); setInterval(tickHome,10000); tickUpd(); setInterval(tickUpd,15000); tickWd(); setInterval(tickWd,15000);
+tick(); setInterval(tick,2000); tickHome(); setInterval(tickHome,10000); tickUpd(); setInterval(tickUpd,15000);
 </script></body></html>"""
 
 
@@ -1782,6 +1564,161 @@ __BAR_JS__
 
 # Other programs' pages (SkyAware, Flightradar24, AIS-catcher) shown inside SkyHarbor,
 # under the same header bar. Their own files are never changed.
+RADIOS_PAGE = r"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SkyHarbor radio setup</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<style>
+:root{--bg:#14181d;--card:#1f252c;--txt:#e8ecf0;--dim:#93a0ad;--link:#7cc4ff;--green:#2fb35a;--amber:#e0a020;--red:#d9443a;--teal:#2fc4a8}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--txt);font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+__BAR_CSS__
+main{padding:20px 24px 28px;display:flex;flex-direction:column;gap:16px;max-width:1280px}
+.back{color:var(--link);text-decoration:none;font-size:14px}
+h1{margin:6px 0 4px;font-size:28px}
+.lead{margin:0;color:var(--dim);font-size:15px}
+.box{display:flex;align-items:flex-start;gap:12px;border-radius:10px;padding:12px 16px;font-size:15px;line-height:1.45}
+.box.amber{background:#2a2616;border:1px solid var(--amber)}
+.box.red{background:#2c1716;border:1px solid var(--red)}
+.box.green{background:#16261c;border:1px solid var(--green);flex-direction:column;gap:8px}
+.dot{width:10px;height:10px;border-radius:50%;flex:none;margin-top:6px}
+.dot.green{background:var(--green)}.dot.amber{background:var(--amber)}.dot.red{background:var(--red)}
+.tbl{background:var(--card);border-radius:12px;padding:4px 6px;overflow-x:auto}
+.r{display:grid;grid-template-columns:22px minmax(200px,1.3fr) 100px 80px minmax(110px,.8fr) 130px minmax(250px,1.6fr);
+align-items:center;gap:12px;padding:14px 16px;border-top:1px solid #2c343d;min-width:980px}
+.r.head{border-top:none;padding:10px 16px;font-size:12px;font-weight:700;letter-spacing:1px;text-transform:uppercase;color:var(--dim)}
+.r.new{background:#2a2616;border:2px solid var(--amber);border-radius:10px;margin:6px 0}
+.r .dot{margin-top:0}
+.job{font-size:16px;font-weight:700}.sub{font-size:13px;color:var(--dim)}
+.mono{font-family:ui-monospace,Consolas,monospace;font-size:14px}
+.st{font-size:14px;font-weight:600}
+.st.green{color:var(--green)}.st.amber{color:var(--amber)}.st.red{color:var(--red)}
+.acts{display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end;align-items:center}
+.btn{min-height:40px;padding:0 14px;border-radius:8px;font:600 14px system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+border:1px solid #3a4654;background:#283038;color:var(--txt);cursor:pointer}
+.btn:hover{border-color:var(--link)}
+.btn.pri{background:var(--teal);border-color:var(--teal);color:#06210f;font-weight:700}
+.btn:disabled{opacity:.45;cursor:default}
+.steps{display:flex;gap:12px;flex-wrap:wrap}
+.step{flex:1 1 220px;background:var(--card);border-radius:10px;padding:14px 16px;font-size:14px;line-height:1.45}
+.step b{display:block;font-size:13px;color:var(--teal);margin-bottom:4px}
+.tip{margin:0;font-size:13px;color:var(--dim)}
+.tip code{color:var(--txt)}
+.chk{display:flex;align-items:center;gap:10px}
+dialog{background:var(--card);color:var(--txt);border:1px solid #3a4654;border-radius:14px;padding:24px 26px;max-width:600px;width:calc(100% - 32px)}
+dialog::backdrop{background:rgba(8,10,13,.65)}
+dialog h2{margin:0 0 10px;font-size:22px}
+dialog .note{font-size:14px;color:var(--dim);background:#171c22;border-radius:8px;padding:10px 12px;margin-top:12px}
+dialog .row{display:flex;justify-content:flex-end;gap:10px;margin-top:18px}
+#dlgbody{font-size:15px;line-height:1.6}
+</style></head><body>
+__BAR__
+<main>
+<div><a class="back" href="/status">&lsaquo; Status</a>
+<h1>Radio setup</h1>
+<p class="lead">Each radio carries a SkyHarbor serial number so the right program always uses it. Plug in a new dongle and it appears here.</p></div>
+<div id="top"></div>
+<div class="tbl" id="tbl"></div>
+<div class="steps">
+<div class="step"><b>STEP 1</b>Plug the new dongle in, on the antenna for its job.</div>
+<div class="step"><b>STEP 2</b>Choose its job. SkyHarbor pauses that program and writes the serial number.</div>
+<div class="step"><b>STEP 3</b>Unplug it and plug it back in (or reboot). Its card turns green.</div>
+</div>
+<p class="tip">Not sure which stick is which? Unplug one and its row turns red within a few seconds. SkyHarbor only ever writes its own serial numbers to a dongle that isn't labelled yet, and asks before it does.</p>
+<p class="tip" id="help" hidden>Radio setup needs the one-time setup on the Pi. In a terminal run
+<code>sudo python3 /opt/sdr-status/sdr_status.py --setup</code> then <code>sudo systemctl restart sdr-status</code>.</p>
+</main>
+<dialog id="dlg" aria-labelledby="dlgt"><h2 id="dlgt"></h2><div id="dlgbody"></div>
+<div class="row"><button type="button" class="btn" id="dlgno">Cancel</button><button type="button" class="btn pri" id="dlgyes"></button></div></dialog>
+__BAR_JS__
+<script>
+let D = null, msg = '', rebooting = false, wentDown = false, onYes = null, asked = 0;
+function esc(s){return String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
+const CK = '<svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5" fill="none" stroke="#2fb35a" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+const WT = '<svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8" fill="none" stroke="#e0a020" stroke-width="3"/></svg>';
+const nice = l => ({'RECEIVING':'Receiving','PLUGGED IN - no signal':'Plugged in, quiet'}[l] || (l.startsWith('PLUGGED IN - service') ? 'Program not running' : l.charAt(0) + l.slice(1).toLowerCase()));
+function render(){
+ const d = D; if(!d) return;
+ document.getElementById('help').hidden = d.can_label;
+ const job = id => d.jobs.find(j => j.id === id);
+ let top = '';
+ const r = d.result;
+ if (r && r.ok) {
+  const j = job(r.job), back = j && j.usb_port;
+  top += `<div class="box green"><div style="font-size:19px;font-weight:700">${esc(r.message)}</div>
+   <div class="chk">${CK}<span>Serial ${esc(r.serial)} written to the dongle on USB port ${esc(r.port)}</span></div>
+   <div class="chk">${back ? CK : WT}<span>${back ? 'Replugged: it is in use now' : '<b>Waiting for you to unplug it and plug it back in</b>'}</span></div>
+   ${back ? '' : `<div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap"><span class="sub">The new serial only takes effect after a replug. Can't reach it?</span><button type="button" class="btn" data-reboot="1"${d.can_label?'':' disabled'}>Reboot the Pi instead</button></div>`}</div>`;
+ } else if (r) {
+  top += `<div class="box red"><span class="dot red"></span><span><b>Nothing was changed.</b> ${esc(r.message)}</span></div>`;
+ }
+ if (msg) top += `<div class="box amber"><span class="dot amber"></span><span>${esc(msg)}</span></div>`;
+ if (d.dupes.length) top += `<div class="box red"><span class="dot red"></span><span><b>Two dongles share serial ${esc(d.dupes.join(', '))}.</b> SkyHarbor can't tell them apart. Unplug one, label the other, then plug the first back in.</span></div>`;
+ const pending = n => r && r.ok && r.port === n.usb_port && job(r.job) && !job(r.job).usb_port;
+ const fresh = d.new.filter(n => !pending(n));
+ fresh.forEach(n => {
+  const s = d.suggest && job(d.suggest);
+  top += `<div class="box amber"><span class="dot amber"></span><span><b>New dongle found on USB port ${esc(n.usb_port)}.</b>${s ? ` ${esc(s.title)} has no radio plugged in, so this is probably its replacement.` : ' Choose its job below.'}</span></div>`;
+ });
+ document.getElementById('top').innerHTML = top;
+ const busy = d.busy || !d.can_label || d.dupes.length > 0;
+ const rowNew = n => `<div class="r new"><span class="dot amber"></span><div><div class="job">New dongle</div><div class="sub">Not labelled yet</div></div>
+  <span class="mono">${esc(n.serial || '(none)')}</span><span class="mono">${esc(n.usb_port)}</span><span class="sub">${esc(n.product)}</span>
+  <span class="st amber">Not in use</span><div class="acts"><span class="sub">Make it:</span>${d.jobs.map(j =>
+   `<button type="button" class="btn${d.suggest === j.id ? ' pri' : ''}" data-port="${esc(n.usb_port)}" data-job="${esc(j.id)}"${busy || j.usb_port ? ' disabled' : ''}${j.usb_port ? ` title="${esc(j.title)} already has a radio plugged in"` : ''}>${esc(j.title.split(' · ')[0] === 'Aircraft' ? 'Aircraft 1090' : j.title.split(' · ')[0] === 'UAT' ? 'UAT 978' : 'Ships AIS')}</button>`).join('')}</div></div>`;
+ const rowJob = j => {
+  const waiting = r && r.ok && r.job === j.id && !j.usb_port;
+  const st = j.usb_port ? j.state : waiting ? 'amber' : 'red';
+  const txt = j.usb_port ? nice(j.label) : waiting ? 'Replug to start' : 'Not plugged in';
+  return `<div class="r"><span class="dot ${st}"></span><div><div class="job">${esc(j.title)}</div><div class="sub">${esc(j.service)}</div></div>
+   <span class="mono">${esc(j.serial)}</span><span class="mono">${esc(j.usb_port || (waiting ? r.port : '–'))}</span><span class="sub">${esc(j.product || '–')}</span>
+   <span class="st ${st}">${esc(txt)}</span><span></span></div>`;
+ };
+ document.getElementById('tbl').innerHTML = `<div class="r head"><span></span><span>Job</span><span>Serial</span><span>USB port</span><span>Dongle</span><span>State</span><span></span></div>`
+  + fresh.map(rowNew).join('') + d.jobs.filter(j => j.configured || j.usb_port || (r && r.ok && r.job === j.id)).map(rowJob).join('');
+}
+function ask(title, body, yes, fn){
+ document.getElementById('dlgt').textContent = title;
+ document.getElementById('dlgbody').innerHTML = body;
+ document.getElementById('dlgyes').textContent = yes;
+ onYes = fn; document.getElementById('dlg').showModal();
+}
+document.getElementById('dlgno').onclick = () => document.getElementById('dlg').close();
+document.getElementById('dlgyes').onclick = async () => { document.getElementById('dlg').close(); if (onYes) await onYes(); };
+async function post(body){
+ try{ const r = await fetch('/radio', {method:'POST', headers:{'Content-Type':'application/json','X-SkyHarbor':'restart'}, body:JSON.stringify(body)});
+  const j = await r.json(); return [r.ok, j.message]; }catch(e){ return [false, 'Could not reach the Pi']; }
+}
+document.addEventListener('click', e => {
+ const b = e.target.closest('button[data-job]');
+ if (b) {
+  const j = D.jobs.find(x => x.id === b.dataset.job), n = D.new.find(x => x.usb_port === b.dataset.port);
+  ask(`Make this dongle the ${j.title.replace(' · ', ' ')} radio?`,
+   `<div class="sub" style="font-size:15px">Dongle on USB port <b style="color:var(--txt)">${esc(n.usb_port)}</b>, serial now <span class="mono" style="color:var(--txt)">${esc(n.serial || '(none)')}</span></div>
+    <div style="margin-top:10px">SkyHarbor will:<br>1. Pause <b>${esc(j.service)}</b> for a moment<br>2. Write serial <span class="mono">${esc(j.serial)}</span> to this dongle<br>3. Start ${esc(j.service)} again, ready for when you replug it</div>
+    <div class="note">Only this dongle changes. Your other radios keep running, and so do your feeds.</div>`,
+   'Label it ' + j.title.split(' · ')[1].replace(/ MHz/, '').replace('162', 'AIS'),
+   async () => { asked = Date.now() / 1000; msg = 'Writing the label...'; render(); const [ok, m] = await post({action:'label', job:j.id, port:n.usb_port}); msg = ok ? 'Writing the label...' : m; tick(); });
+  return;
+ }
+ if (e.target.closest('button[data-reboot]')) {
+  ask('Reboot the Pi?', 'SkyHarbor and all your feeds stop while it restarts, and are back in about two minutes. The new label takes effect after the reboot.',
+   'Reboot now', async () => { const [ok, m] = await post({action:'reboot'}); msg = m; if (ok) rebooting = true; render(); });
+ }
+});
+async function tick(){
+ try{ const r = await fetch('/radios.json', {cache:'no-store'}); D = await r.json();
+  if (rebooting && wentDown) { location.reload(); return; }
+  if (rebooting) msg = 'Rebooting... this page reloads when SkyHarbor is back.';
+  else if (msg === 'Writing the label...' && ((D.result && D.result.time >= asked - 2) || !D.busy)) msg = '';
+  render(); }
+ catch(e){ if (rebooting) { wentDown = true; msg = 'Rebooting... this page reloads when SkyHarbor is back.'; render(); } }
+}
+tick(); setInterval(tick, 2000);
+</script></body></html>"""
+
+
 FRAME_PAGE = r"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -1826,9 +1763,12 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path.startswith("/home.json"):
             body = json.dumps(home_data()).encode()
             ctype = "application/json"
-        elif self.path.split("?")[0] == "/watchdog.json":
-            body = json.dumps(watchdog_info()).encode()
+        elif self.path.split("?")[0] == "/radios.json":
+            body = json.dumps(radios_data()).encode()
             ctype = "application/json"
+        elif self.path.split("?")[0] in ("/radios", "/radios/"):
+            body = page(RADIOS_PAGE, "status").encode()
+            ctype = "text/html; charset=utf-8"
         elif self.path.split("?")[0] == "/update.json":
             body = json.dumps(update_info()).encode()
             ctype = "application/json"
@@ -1888,7 +1828,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         route = self.path.split("?")[0]
-        if route not in ("/restart", "/update"):
+        if route not in ("/restart", "/update", "/radio"):
             self.send_error(404)
             return
         # Only SkyHarbor's own page can ask: other sites can't send this header without the
@@ -1907,6 +1847,13 @@ class Handler(BaseHTTPRequestHandler):
                 req = {}
             if route == "/restart":
                 code, msg = request_restart(req.get("service"))
+            elif route == "/radio":
+                if req.get("action") == "label":
+                    code, msg = request_label(str(req.get("job")), str(req.get("port")))
+                elif req.get("action") == "reboot":
+                    code, msg = request_reboot()
+                else:
+                    code, msg = 400, "Unknown request"
             elif req.get("action") == "check":
                 check_updates()
                 code, msg = 200, "Checked"
@@ -1963,9 +1910,6 @@ if __name__ == "__main__":
         sys.exit(0)
     if "--restart-helper" in sys.argv:
         restart_helper()
-        sys.exit(0)
-    if "--watchdog" in sys.argv:
-        watchdog()
         sys.exit(0)
     try:
         os.makedirs(RESTART_DIR, exist_ok=True)   # only works when systemd gave us /run/sdr-status
