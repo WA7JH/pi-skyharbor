@@ -10,6 +10,7 @@ with Restart buttons. Uses only the Python standard library.
 Run as root once:  python3 sdr_status.py --setup   (sets up the Restart buttons)
 """
 import collections
+import csv
 import glob
 import html
 import json
@@ -25,7 +26,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = 8095
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 
 # One entry per dongle, matched by the serial number written to its EEPROM.
 # The installer writes /opt/sdr-status/dongles.json; these are the defaults.
@@ -97,6 +98,154 @@ def listen(d):
         time.sleep(3)
 
 
+# ---------------------------------------------------------------- APRS ---------
+# Optional: receive-only APRS on 144.39 MHz (set up with --setup-aprs). rtl_fm feeds
+# Dire Wolf, which decodes every position format (Mic-E included) into a daily CSV log;
+# SkyHarbor follows that log. Nothing is transmitted, digipeated or forwarded.
+APRS_SERVICE = "skyharbor-aprs"
+APRS_UNIT = "/etc/systemd/system/skyharbor-aprs.service"
+APRS_LOG_DIR = "/var/log/skyharbor-aprs"
+APRS_KEEP = 2 * 3600          # stations shown on the map for this long after last heard
+aprs_stations = {}
+
+
+def aprs_installed():
+    return os.path.exists(APRS_UNIT)
+
+
+def _csv_records(buf):
+    """Split Dire Wolf's CSV text into complete records (a quoted field can hold a newline).
+    Returns (records, leftover)."""
+    out, start, quoted = [], 0, False
+    for i, ch in enumerate(buf):
+        if ch == '"':
+            quoted = not quoted
+        elif ch == "\n" and not quoted:
+            out.append(buf[start:i])
+            start = i + 1
+    return out, buf[start:]
+
+
+def _num(v):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def aprs_packet(row, s):
+    now = time.time()
+    t = _num(row.get("utime")) or now
+    if now - t < 120:                      # live packet (not one replayed at start-up)
+        with lock:
+            stamps[s].append(now)
+            last_msg[s] = now
+    lat, lon = _num(row.get("latitude")), _num(row.get("longitude"))
+    if lat is None or lon is None or (lat == 0 and lon == 0) or now - t > APRS_KEEP:
+        return
+    name = (row.get("name") or row.get("source") or "").strip()
+    if not name:
+        return
+    alt = _num(row.get("altitude"))
+    with lock:
+        aprs_stations[name] = {
+            "call": name, "src": (row.get("source") or "").strip(), "via": (row.get("heard") or "").strip(),
+            "lat": lat, "lon": lon, "symbol": (row.get("symbol") or "")[:2],
+            "speed": _num(row.get("speed")), "course": _num(row.get("course")),
+            "alt_ft": round(alt * 3.28084) if alt is not None else None,
+            "comment": " ".join((row.get("comment") or "").split())[:120],
+            "status": " ".join((row.get("status") or "").split())[:80], "heard": t}
+
+
+def aprs_listen(d):
+    """Follow Dire Wolf's newest daily log, counting packets and keeping station positions."""
+    s, path, f, header, buf = d["serial"], None, None, None, ""
+    while True:
+        try:
+            files = sorted(glob.glob(os.path.join(APRS_LOG_DIR, "*.log")))
+            newest = files[-1] if files else None
+            if newest != path:
+                if f:
+                    f.close()
+                f, path, header, buf = (open(newest, encoding="utf-8", errors="replace") if newest else None), newest, None, ""
+            if f:
+                chunk = f.read()
+                if chunk:
+                    recs, buf = _csv_records(buf + chunk)
+                    for rec in recs:
+                        fields = next(csv.reader([rec]), [])
+                        if not fields:
+                            continue
+                        if fields[0] == "chan":
+                            header = fields
+                        elif header:
+                            aprs_packet(dict(zip(header, fields)), s)
+        except OSError:
+            path = None
+        with lock:
+            for k in [k for k, v in aprs_stations.items() if time.time() - v["heard"] > APRS_KEEP]:
+                del aprs_stations[k]
+        time.sleep(1)
+
+
+def map_aprs():
+    now = time.time()
+    with lock:
+        return [dict(v, age=int(now - v["heard"])) for v in aprs_stations.values()]
+
+
+APRS_CONF = """# SkyHarbor: APRS receive only. Nothing is transmitted, digipeated or forwarded.
+ADEVICE stdin null
+ARATE 24000
+ACHANNELS 1
+CHANNEL 0
+MYCALL N0CALL
+MODEM 1200
+AGWPORT 0
+KISSPORT 0
+"""
+
+
+def setup_aprs():
+    """sudo python3 sdr_status.py --setup-aprs : add receive-only APRS (needs a 4th dongle)."""
+    if os.geteuid() != 0:
+        raise SystemExit("Run it as root:  sudo python3 /opt/sdr-status/sdr_status.py --setup-aprs")
+    print("Installing Dire Wolf and the RTL-SDR tools...")
+    subprocess.run(["apt-get", "install", "-y", "direwolf", "rtl-sdr"], check=True)
+    if subprocess.run(["id", "-u", APRS_SERVICE], capture_output=True).returncode != 0:
+        subprocess.run(["useradd", "--system", "--no-create-home", "--shell", "/usr/sbin/nologin",
+                        "--groups", "plugdev", APRS_SERVICE], check=True)
+    serial = next((j["entry"]["serial"] for j in JOBS if j["id"] == "aprs"), "00000144")
+    os.makedirs("/etc/skyharbor", exist_ok=True)
+    with open("/etc/skyharbor/direwolf.conf", "w") as f:
+        f.write(APRS_CONF)
+    with open(APRS_UNIT, "w") as f:
+        f.write("""[Unit]
+Description=SkyHarbor APRS receive (rtl_fm and Dire Wolf, receive only)
+After=network.target
+
+[Service]
+User=%s
+SupplementaryGroups=plugdev
+LogsDirectory=skyharbor-aprs
+LogsDirectoryMode=0755
+ExecStart=/bin/sh -c 'rtl_fm -d %s -f 144.39M -s 24000 - 2>/dev/null | direwolf -c /etc/skyharbor/direwolf.conf -r 24000 -t 0 -q hd -l %s'
+Restart=always
+RestartSec=15
+
+[Install]
+WantedBy=multi-user.target
+""" % (APRS_SERVICE, serial, APRS_LOG_DIR))
+    # Old daily logs: keep two weeks.
+    with open("/etc/cron.daily/skyharbor-aprs", "w") as f:
+        f.write("#!/bin/sh\nfind %s -name '*.log' -mtime +14 -delete 2>/dev/null\nexit 0\n" % APRS_LOG_DIR)
+    os.chmod("/etc/cron.daily/skyharbor-aprs", 0o755)
+    subprocess.run(["systemctl", "daemon-reload"], check=True)
+    subprocess.run(["systemctl", "enable", APRS_SERVICE], check=True)
+    print("APRS receive is installed. Plug in the APRS dongle (on a 2 m antenna), then open\n"
+          "SkyHarbor's Radio setup page and make it the APRS radio. Then: systemctl restart sdr-status")
+
+
 def read(path):
     try:
         with open(path) as f:
@@ -117,7 +266,7 @@ def usb_dongles():
 
 
 def service_state(name):
-    want = {"dump1090-fa": "dump1090-fa", "ais-catcher": "AIS-catcher"}.get(name, name)
+    want = {"dump1090-fa": "dump1090-fa", "ais-catcher": "AIS-catcher", APRS_SERVICE: "direwolf"}.get(name, name)
     for c in glob.glob("/proc/[0-9]*/comm"):
         if read(c) == want:
             return "active"
@@ -165,7 +314,10 @@ def status():
                 "per_min": per_min, "per_10s": per_10s, "last_age": age}
         if is_uat(d):
             card["uplinks_per_min"], card["downlinks_per_min"] = up_min, down_min
-        if d["aircraft_json"] and u:
+        if d["service"] == APRS_SERVICE:
+            with lock:
+                card["stations"] = sum(1 for v in aprs_stations.values() if now - v["heard"] < 3600)
+        if d.get("aircraft_json") and u:
             c = aircraft_counts(d["aircraft_json"])
             if c:
                 card["aircraft"], card["with_pos"] = c
@@ -329,6 +481,7 @@ def map_page():
 def map_data():
     return {"time": time.strftime("%H:%M:%S"), "host": socket.gethostname(),
             "station": get_station(), "aircraft": map_aircraft(), "ships": map_ships(),
+            "aprs": map_aprs(), "aprs_on": any(d["service"] == APRS_SERVICE for d in DONGLES),
             "cache": cache_info()}
 
 
@@ -502,7 +655,7 @@ BAR_JS = r"""<script>
 (function(){
 const V = window.SH_VIEW || null;
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-const SHORT = {'dump1090-fa':'1090', 'dump978-fa':'978', 'ais-catcher':'AIS'};
+const SHORT = {'dump1090-fa':'1090', 'dump978-fa':'978', 'ais-catcher':'AIS', 'skyharbor-aprs':'APRS'};
 const rate = n => n >= 1000 ? (n / 1000).toFixed(1) + 'k/min' : n + '/min';
 window.shBar = function(j) {
   const m = document.getElementById('meta'); if (m) m.textContent = j.host + ' · ' + j.time;
@@ -574,6 +727,7 @@ RESTARTABLE = {
     "sxfeeder": (["sxfeeder"], "the ShipXplorer feeder (sxfeeder)"),
     "pfclient": (["pfclient"], "the Plane Finder feeder (pfclient)"),
     "opensky": (["opensky-feeder"], "the OpenSky Network feeder"),
+    APRS_SERVICE: ([APRS_SERVICE], "APRS receive (Dire Wolf)"),
 }
 RUN_DIR = os.environ.get("RUNTIME_DIRECTORY", "/run/sdr-status").split(":")[0]
 RESTART_DIR = os.path.join(RUN_DIR, "restart")
@@ -885,8 +1039,18 @@ JOBS = [
     {"id": "ais", "title": "Ships · AIS 162 MHz", "entry": {
         "serial": "00000162", "name": "AIS", "band": "162 MHz marine VHF", "service": "ais-catcher",
         "feed_port": 10110, "quiet_after": 180, "aircraft_json": None}},
+    {"id": "aprs", "title": "APRS · 144.39 MHz", "entry": {
+        "serial": "00000144", "name": "APRS", "band": "144.39 MHz, receive only", "service": "skyharbor-aprs",
+        "feed_port": None, "quiet_after": 1800, "aircraft_json": None}},
 ]
-LABEL_RE = re.compile(r"skyharbor-label\.(1090|978|ais)\.([0-9][0-9.-]{0,30})\.([0-9A-Za-z]{1,16}|none)$")
+JOB_SHORT = {"1090": "Aircraft 1090", "978": "UAT 978", "ais": "Ships AIS", "aprs": "APRS"}
+
+
+def jobs_offered():
+    """APRS is only offered once its receiver software is installed (--setup-aprs)."""
+    return [j for j in JOBS if j["id"] != "aprs" or aprs_installed()
+            or any(d.get("service") == j["entry"]["service"] for d in DONGLES)]
+LABEL_RE = re.compile(r"skyharbor-label\.(1090|978|ais|aprs)\.([0-9][0-9.-]{0,30})\.([0-9A-Za-z]{1,16}|none)$")
 REBOOT_REQUEST = "skyharbor-reboot"
 RADIO_RESULT = "radio-result.json"
 _radio = {"requested": 0.0}
@@ -915,13 +1079,13 @@ def radios_data():
     counts = collections.Counter(u["serial"] for u in usb)
     cards = {c["service"]: c for c in status()["dongles"]}
     jobs, job_serials = [], set()
-    for j in JOBS:
+    for j in jobs_offered():
         s = job_serial(j)
         job_serials.add(s)
         configured = any(d.get("service") == j["entry"]["service"] for d in DONGLES)
         dev = next((u for u in usb if u["serial"] == s), None)
         c = cards.get(j["entry"]["service"])
-        jobs.append({"id": j["id"], "title": j["title"], "serial": s, "service": j["entry"]["service"],
+        jobs.append({"id": j["id"], "title": j["title"], "short": JOB_SHORT[j["id"]], "serial": s, "service": j["entry"]["service"],
                      "configured": configured, "usb_port": dev["usb_port"] if dev else None,
                      "product": dev["product"] if dev else None,
                      "state": c["state"] if c else ("amber" if dev else "red"),
@@ -944,7 +1108,7 @@ def radios_data():
 def request_label(job_id, port):
     if not restart_ready():
         return 503, "Radio setup isn't set up on this Pi yet"
-    job = next((j for j in JOBS if j["id"] == job_id), None)
+    job = next((j for j in jobs_offered() if j["id"] == job_id), None)
     usb = usb_list()
     dev = next((u for u in usb if u["usb_port"] == port), None)
     if not job or not dev or not re.fullmatch(r"[0-9][0-9.-]{0,30}", port):
@@ -1303,6 +1467,7 @@ function renderStatus(){
   let extra='';
   if(d.uplinks_per_min!==undefined) extra+=`<div class="row"><span>Ground stations (last min)</span><span>${d.uplinks_per_min} msgs</span></div><div class="row"><span>Aircraft msgs (last min)</span><span>${d.downlinks_per_min} msgs</span></div>`;
   if(d.aircraft!==undefined) extra+=`<div class="row"><span>Aircraft (with position)</span><span>${d.aircraft} (${d.with_pos})</span></div>`;
+  if(d.stations!==undefined) extra+=`<div class="row"><span>Stations heard (last hour)</span><span>${d.stations}</span></div>`;
   const flash = prev[d.serial]!==undefined && d.per_10s>0 && d.last_age!==null && d.last_age<=2 ? ' pulse':'';
   const btn = rsButton(d.service);
   return `<section class="card ${d.state}" id="r-${esc(d.serial)}">
@@ -1421,7 +1586,7 @@ MAP_PAGE = r"""<!DOCTYPE html>
 <script src="lib/leaflet.js"></script>
 <style>
 :root{--bg:#14181d;--card:#1f252c;--txt:#e8ecf0;--dim:#93a0ad;
---adsb:#4ea3ff;--uat:#e0a020;--ship:#2fc4a8;--fixed:#b48cff;--red:#d9443a}
+--adsb:#4ea3ff;--uat:#e0a020;--ship:#2fc4a8;--fixed:#b48cff;--aprs:#ff6fb5;--red:#d9443a}
 *{box-sizing:border-box}
 html,body{height:100%;margin:0;background:var(--bg);color:var(--txt);
 font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
@@ -1454,6 +1619,7 @@ __BAR__
  <label><input type="checkbox" id="tuat" checked><span class="sw" style="background:var(--uat)"></span>Aircraft UAT 978<span class="n" id="nuat">0</span></label>
  <label><input type="checkbox" id="tship" checked><span class="sw" style="background:var(--ship)"></span>Ships<span class="n" id="nship">0</span></label>
  <label><input type="checkbox" id="tfixed"><span class="sw" style="background:var(--fixed)"></span>Buoys &amp; base stations<span class="n" id="nfixed">0</span></label>
+ <label id="laprs" hidden><input type="checkbox" id="taprs" checked><span class="sw" style="background:var(--aprs)"></span>APRS stations<span class="n" id="naprs">0</span></label>
  <label><input type="checkbox" id="tlbl" checked>Labels</label>
  <div id="cache" class="cachel"></div>
 </div>
@@ -1465,8 +1631,8 @@ L.tileLayer('tiles/{z}/{x}/{y}.png', {
   maxZoom: 19,
   attribution:'&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'}).addTo(map);
 const layers = {a1090:L.layerGroup().addTo(map), uat:L.layerGroup().addTo(map),
-  ship:L.layerGroup().addTo(map), fixed:L.layerGroup()};
-const toggles = {t1090:'a1090', tuat:'uat', tship:'ship', tfixed:'fixed'};
+  ship:L.layerGroup().addTo(map), fixed:L.layerGroup(), aprs:L.layerGroup().addTo(map)};
+const toggles = {t1090:'a1090', tuat:'uat', tship:'ship', tfixed:'fixed', taprs:'aprs'};
 for (const [id, k] of Object.entries(toggles)) {
   const el = document.getElementById(id);
   try { const v = localStorage.getItem('sh_'+id); if (v !== null) el.checked = v === '1'; } catch(e) {}
@@ -1483,6 +1649,8 @@ const PLANE = c => `<path d="M12 2 L13.6 9 L21 13 L21 14.6 L13.6 12.6 L13.2 18.4
 const BOAT = c => `<path d="M12 2 L17 17 L12 14.5 L7 17 Z" fill="${c}" stroke="#000" stroke-width=".8"/>`;
 const STILL = c => `<circle cx="12" cy="12" r="5" fill="${c}" stroke="#000" stroke-width=".8"/>`;
 const FIXED = c => `<path d="M12 6 L18 12 L12 18 L6 12 Z" fill="${c}" stroke="#000" stroke-width=".8"/>`;
+const APRSMOV = c => `<path d="M12 3 L18 19 L12 15.5 L6 19 Z" fill="${c}" stroke="#000" stroke-width=".8"/>`;
+const APRSFIX = c => `<circle cx="12" cy="12" r="6.5" fill="none" stroke="${c}" stroke-width="2.4"/><circle cx="12" cy="12" r="2.6" fill="${c}"/>`;
 function icon(shape, color, rot, label, lblClass) {
   const svg = `<svg width="24" height="24" viewBox="0 0 24 24" style="transform:rotate(${rot||0}deg)">${shape(color)}</svg>`;
   const lbl = label ? `<span class="lbl ${lblClass||''}">${esc(label)}</span>` : '';
@@ -1504,6 +1672,16 @@ function shipPopup(s) {
    ${s.status?esc(s.status)+'<br>':''}${s.dest?'Destination '+esc(s.dest)+'<br>':''}
    <span class="pd">Heard ${s.age<60?s.age+' s':Math.round(s.age/60)+' min'} ago</span><br>
    <a href="https://www.marinetraffic.com/en/ais/details/ships/mmsi:${s.mmsi}" target="_blank" rel="noopener">MarineTraffic</a>`;
+}
+function aprsPopup(p) {
+  const moving = p.speed !== null && p.speed >= 2;
+  const ago = p.age < 60 ? p.age + ' s' : p.age < 3600 ? Math.round(p.age/60) + ' min' : (p.age/3600).toFixed(1) + ' h';
+  return `<div class="pt">${esc(p.call)}<span class="tag" style="background:var(--aprs)">APRS</span></div>
+   ${p.src && p.src !== p.call ? `<div class="pd">Object from ${esc(p.src)}</div>` : ''}
+   ${moving ? `Speed ${fmt(p.speed,' kt')} · Course ${fmt(p.course,'°')}<br>` : ''}${p.alt_ft != null ? `Altitude ${fmt(p.alt_ft,' ft')}<br>` : ''}
+   ${p.comment ? esc(p.comment) + '<br>' : ''}${p.status ? esc(p.status) + '<br>' : ''}
+   <span class="pd">Heard ${ago} ago${p.via && p.via !== p.src ? ' via ' + esc(p.via) : ''}</span><br>
+   <a href="https://aprs.fi/#!call=a%2F${encodeURIComponent(p.src || p.call)}" target="_blank" rel="noopener">aprs.fi</a>`;
 }
 // Keep one marker per object and move it, so open popups stay open.
 const markers = {};
@@ -1541,6 +1719,15 @@ function render(j) {
     upsert('s' + s.mmsi, s.fixed ? layers.fixed : layers.ship, [s.lat, s.lon],
       icon(shape, s.fixed ? '#b48cff' : '#2fc4a8', rot, s.name || (s.fixed ? '' : String(s.mmsi))), shipPopup(s));
   }
+  document.getElementById('laprs').hidden = !j.aprs_on;
+  let naprs = 0;
+  for (const p of (j.aprs || [])) {
+    naprs++;
+    const moving = p.speed !== null && p.speed >= 2;
+    upsert('p' + p.call, layers.aprs, [p.lat, p.lon],
+      icon(moving ? APRSMOV : APRSFIX, '#ff6fb5', moving ? (p.course || 0) : 0, p.call), aprsPopup(p));
+  }
+  document.getElementById('naprs').textContent = naprs;
   for (const k in markers) if (!markers[k]._seen) { markers[k]._layer.removeLayer(markers[k]); delete markers[k]; }
   document.getElementById('n1090').textContent = n1090;
   document.getElementById('nuat').textContent = nuat;
@@ -1562,8 +1749,6 @@ __BAR_JS__
 </body></html>"""
 
 
-# Other programs' pages (SkyAware, Flightradar24, AIS-catcher) shown inside SkyHarbor,
-# under the same header bar. Their own files are never changed.
 RADIOS_PAGE = r"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -1666,7 +1851,7 @@ function render(){
  const rowNew = n => `<div class="r new"><span class="dot amber"></span><div><div class="job">New dongle</div><div class="sub">Not labelled yet</div></div>
   <span class="mono">${esc(n.serial || '(none)')}</span><span class="mono">${esc(n.usb_port)}</span><span class="sub">${esc(n.product)}</span>
   <span class="st amber">Not in use</span><div class="acts"><span class="sub">Make it:</span>${d.jobs.map(j =>
-   `<button type="button" class="btn${d.suggest === j.id ? ' pri' : ''}" data-port="${esc(n.usb_port)}" data-job="${esc(j.id)}"${busy || j.usb_port ? ' disabled' : ''}${j.usb_port ? ` title="${esc(j.title)} already has a radio plugged in"` : ''}>${esc(j.title.split(' · ')[0] === 'Aircraft' ? 'Aircraft 1090' : j.title.split(' · ')[0] === 'UAT' ? 'UAT 978' : 'Ships AIS')}</button>`).join('')}</div></div>`;
+   `<button type="button" class="btn${d.suggest === j.id ? ' pri' : ''}" data-port="${esc(n.usb_port)}" data-job="${esc(j.id)}"${busy || j.usb_port ? ' disabled' : ''}${j.usb_port ? ` title="${esc(j.title)} already has a radio plugged in"` : ''}>${esc(j.short)}</button>`).join('')}</div></div>`;
  const rowJob = j => {
   const waiting = r && r.ok && r.job === j.id && !j.usb_port;
   const st = j.usb_port ? j.state : waiting ? 'amber' : 'red';
@@ -1698,7 +1883,7 @@ document.addEventListener('click', e => {
    `<div class="sub" style="font-size:15px">Dongle on USB port <b style="color:var(--txt)">${esc(n.usb_port)}</b>, serial now <span class="mono" style="color:var(--txt)">${esc(n.serial || '(none)')}</span></div>
     <div style="margin-top:10px">SkyHarbor will:<br>1. Pause <b>${esc(j.service)}</b> for a moment<br>2. Write serial <span class="mono">${esc(j.serial)}</span> to this dongle<br>3. Start ${esc(j.service)} again, ready for when you replug it</div>
     <div class="note">Only this dongle changes. Your other radios keep running, and so do your feeds.</div>`,
-   'Label it ' + j.title.split(' · ')[1].replace(/ MHz/, '').replace('162', 'AIS'),
+   'Label it ' + j.short,
    async () => { asked = Date.now() / 1000; msg = 'Writing the label...'; render(); const [ok, m] = await post({action:'label', job:j.id, port:n.usb_port}); msg = ok ? 'Writing the label...' : m; tick(); });
   return;
  }
@@ -1719,6 +1904,8 @@ tick(); setInterval(tick, 2000);
 </script></body></html>"""
 
 
+# Other programs' pages (SkyAware, Flightradar24, AIS-catcher) shown inside SkyHarbor,
+# under the same header bar. Their own files are never changed.
 FRAME_PAGE = r"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -1908,6 +2095,9 @@ if __name__ == "__main__":
     if "--setup" in sys.argv:
         setup()
         sys.exit(0)
+    if "--setup-aprs" in sys.argv:
+        setup_aprs()
+        sys.exit(0)
     if "--restart-helper" in sys.argv:
         restart_helper()
         sys.exit(0)
@@ -1918,5 +2108,5 @@ if __name__ == "__main__":
     cache_init()
     threading.Thread(target=update_loop, daemon=True).start()
     for d in DONGLES:
-        threading.Thread(target=listen, args=(d,), daemon=True).start()
+        threading.Thread(target=aprs_listen if d["service"] == APRS_SERVICE else listen, args=(d,), daemon=True).start()
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()

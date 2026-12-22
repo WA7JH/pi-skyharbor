@@ -119,6 +119,15 @@ Tap **Status** in the bar, or open `http://PI:8095/status`. Bookmark it on your 
 
 Open **Status → Radio setup** (or `http://PI:8095/radios`). Plug in the new dongle and it appears, highlighted, with buttons to make it the **Aircraft 1090**, **UAT 978** or **Ships AIS** radio. SkyHarbor asks first, writes the dongle's serial number, then tells you to unplug it and plug it back in (or offers to reboot the Pi). It only labels a dongle that isn't labelled yet, and won't while two dongles share a serial.
 
+### Optional: APRS receive (144.39 MHz)
+
+If you have a spare dongle and a 2 m antenna, SkyHarbor can show local APRS stations on its map. It's **receive only and local only**: nothing is transmitted, digipeated or sent to APRS-IS, so no callsign or passcode is needed.
+
+1. `sudo python3 /opt/sdr-status/sdr_status.py --setup-aprs` (installs Dire Wolf and SkyHarbor's receive-only setup)
+2. Plug in the dongle, open **Radio setup**, and make it the **APRS** radio.
+
+APRS stations then appear as their own layer on the map, with an APRS card on the Status page.
+
 ### Updates
 
 SkyHarbor can update itself. The **Updates** section at the bottom of the Status page shows your version and the newest one, with **Check now** and **Update now** buttons and a list of what's new. Turn on **Install updates automatically** and it installs new versions by itself (it checks GitHub twice a day). Updates only replace SkyHarbor's own program, never the feeders, and if a new version doesn't start, the previous one is put back automatically.
@@ -166,7 +175,8 @@ This project glues together other people's work:
 [dump1090-fa & PiAware](https://flightaware.com/adsb/piaware/) (FlightAware),
 [fr24feed](https://www.flightradar24.com/share-your-data) (Flightradar24),
 [ADS-B Exchange feed client](https://www.adsbexchange.com/),
-[AIS-catcher](https://github.com/jvde-github/AIS-catcher) (jvde-github).
+[AIS-catcher](https://github.com/jvde-github/AIS-catcher) (jvde-github),
+[Dire Wolf](https://github.com/wb2osz/direwolf) (WB2OSZ) for the optional APRS receive.
 The SkyHarbor map uses [Leaflet](https://leafletjs.com/) with the [OpenStreetMap](https://www.openstreetmap.org/copyright) map.
 It downloads each one from its official source at install time. This project isn't affiliated with any of those networks.
 The SkyHarbor logo's letters are drawn from [Space Grotesk](https://github.com/floriankarsten/space-grotesk) (SIL Open Font License).

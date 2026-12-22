@@ -2,6 +2,14 @@
 
 All notable changes to Pi SkyHarbor Feeder (formerly pi-sdr-feeder). Newest first.
 
+## 2.1.0 — 2026-12-22
+
+- **Optional APRS receive** on 144.39 MHz, for builders with a spare dongle and a 2 m antenna. Install it with `sudo python3 /opt/sdr-status/sdr_status.py --setup-aprs`, plug in the dongle, and make it the **APRS** radio on the Radio setup page.
+- **Receive only, local only:** rtl_fm feeds Dire Wolf with a configuration that never transmits, digipeats or forwards anything to APRS-IS. No callsign or passcode is needed.
+- **APRS stations on the SkyHarbor map**, as their own layer: callsigns, mobiles drawn as arrows along their course, and a popup with speed, course, altitude, comment, how long ago it was heard and the station that relayed it. Stations stay on the map for 2 hours after they were last heard. Every APRS position format is understood, including Mic-E from mobiles.
+- An **APRS** card on the Status page (packets a minute, stations heard in the last hour, Restart button) and an **APRS** button in the bar.
+- Dire Wolf's daily packet logs are kept in `/var/log/skyharbor-aprs` for two weeks.
+
 ## 2.0.0 — 2026-12-22
 
 - **Radio setup page** (`http://PI:8095/radios`, linked from the Status page and the Pages menu): replace or add a dongle without the command line. It lists every RTL-SDR the Pi sees with its job, serial, USB port and state, and highlights a new, unlabelled one. When a job has lost its radio, it suggests the new dongle is the replacement.
