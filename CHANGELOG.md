@@ -2,6 +2,17 @@
 
 All notable changes to Pi SkyHarbor Feeder (formerly pi-sdr-feeder). Newest first.
 
+## 2.6.0 — 2026-12-22
+
+- **The map now uses [CommsUnit](https://github.com/WA7JH/commsunit)'s symbols.** Aircraft are drawn by type, from a Cessna or a PC-12 to a helicopter with the right number of rotor blades, in their airline's color. Ships are drawn by kind, including Washington State Ferries, Kitsap Transit fast ferries and the Coast Guard. Drones and APRS stations have their own symbols too.
+- **Buoys look like buoys,** with the right shape, color and flashing light for their kind. A buoy shows its kind after its next report, usually within 3 minutes. They're still off until you tick **Buoys & base stations**.
+- **Strobes, beacons, landing lights, ship lights and contrails.** Turn off **Lights and motion** in the legend for a still map.
+- **Aircraft types come from the list that FlightAware's decoder already keeps on the Pi,** so nothing is looked up online. An aircraft that isn't in it is drawn by the category it sends. The popup shows the type.
+- An aircraft heard on 978 MHz still has UAT in its label, but it's no longer amber.
+- **The symbols download once, in the background,** and stay on the Pi. If they can't be downloaded, the map uses the old shapes and tries again every minute.
+- **License:** the symbols are in their own folder, `symbols/`, under GPL v3. The rest of SkyHarbor stays MIT, except the drone receiver's firmware.
+- `map.json` has more about each aircraft and ship. Nothing in it was renamed or removed.
+
 ## 2.5.0 — 2026-12-22
 
 - **Emergency squawks stand out on the map.** An aircraft sending 7500 (hijacking), 7600 (radio failure) or 7700 (emergency) turns red and larger, with a flashing ring and a label that says what the code means. Before, the code was only in the popup.

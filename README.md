@@ -169,12 +169,13 @@ If the same radio keeps dropping, or several drop together, the usual cause is p
 
 Open `http://PI/`, or tap **Map** in the bar. One map shows everything your Pi hears, updated every 2 seconds:
 
-- **Blue planes:** aircraft on 1090 MHz.
-- **Amber planes marked UAT:** aircraft on 978 MHz.
-- **Large red planes with a ring:** aircraft sending an emergency code: 7500 (hijacking), 7600 (radio failure) or 7700 (emergency). A red banner names them too. They show even with their layer turned off.
-- **Teal arrows and dots:** ships (arrows are moving, dots are stopped or moored).
-- **Purple diamonds:** buoys and AIS base stations (off by default).
-- **Pink symbols:** APRS stations, and **lime quadcopters:** drones, if you've added those receivers.
+- **Aircraft** are drawn by type, such as airliners, light aircraft and helicopters, in their airline's color. **UAT** in the label means it was heard on 978 MHz.
+- **Large red aircraft with a ring:** aircraft sending an emergency code: 7500 (hijacking), 7600 (radio failure) or 7700 (emergency). A red banner names them too. They show even with their layer turned off.
+- **Ships** are drawn by kind and turn to their heading.
+- **Buoys** have their own shape, color and flashing light. They and AIS base stations (purple diamonds) are off by default.
+- **APRS stations** and **purple drones,** if you've added those receivers.
+
+The symbols are [CommsUnit](https://github.com/WA7JH/commsunit)'s. Turn off **Lights and motion** in the legend for a still map.
 
 Tap any plane or ship for details and links to ADS-B Exchange, FlightAware or MarineTraffic. The checkboxes hide or show each kind, and your phone remembers your choice. The map only reads what your decoders already publish, so it doesn't change anything you feed.
 
@@ -215,10 +216,10 @@ This project glues together other people's work:
 [AIS-catcher](https://github.com/jvde-github/AIS-catcher) (jvde-github),
 [Dire Wolf](https://github.com/wb2osz/direwolf) (WB2OSZ) for the optional APRS receive,
 [ESP-IDF and esptool](https://github.com/espressif) (Espressif) for the optional drone receiver.
-The SkyHarbor map uses [Leaflet](https://leafletjs.com/) with the [OpenStreetMap](https://www.openstreetmap.org/copyright) map.
+The SkyHarbor map uses [CommsUnit](https://github.com/WA7JH/commsunit)'s symbols and [Leaflet](https://leafletjs.com/) with the [OpenStreetMap](https://www.openstreetmap.org/copyright) map.
 It downloads each one from its official source at install time. This project isn't affiliated with any of those networks.
 The SkyHarbor logo's letters are drawn from [Space Grotesk](https://github.com/floriankarsten/space-grotesk) (SIL Open Font License).
 
 Pi SkyHarbor Feeder is an independent hobby project. It isn't affiliated with Phoenix Sky Harbor International Airport or with any of the tracking networks above.
 
-Imagined by WA7JH · Built by Claude. MIT license, except the drone receiver's firmware in `firmware/`, which is GPL v3.
+Imagined by WA7JH · Built by Claude. MIT license, except the drone receiver's firmware in `firmware/` and the map symbols in `symbols/`, which are GPL v3. The APRS symbol images are the [aprs.fi symbol set](https://github.com/hessu/aprs-symbols) by Heikki Hannikainen, OH7LZB, with their own terms.

@@ -35,7 +35,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = 8095
-VERSION = "2.5.0"
+VERSION = "2.6.0"
 
 # One entry per dongle, matched by the serial number written to its EEPROM.
 # The installer writes /opt/sdr-status/dongles.json; these are the defaults.
@@ -66,10 +66,31 @@ def is_uat(d):
     return d.get("service") == "dump978-fa"
 
 
+AIDS_MAX = 2000
+aids = {}                     # buoys and other aids to navigation: mmsi -> {"atype", "off", "virt"}
+
+
+def aid_heard(line):
+    """AIS-catcher's ship list doesn't say what kind of buoy it heard, so that's read from the buoy's
+    own report (AIS message 21). Everything needed is in the first sentence."""
+    p = line.split(b",")
+    if len(p) < 7 or not p[0].endswith(b"VDM") or p[2] != b"1" or p[5][:1] != b"E":
+        return
+    bits = "".join(format((c - 48 if c < 88 else c - 56) & 63, "06b") for c in p[5])
+    if len(bits) < 43:
+        return
+    whole = len(bits) >= 270
+    with lock:
+        if len(aids) < AIDS_MAX or int(bits[8:38], 2) in aids:
+            # "off position" only counts when the buoy has a GPS time (seconds below 60)
+            aids[int(bits[8:38], 2)] = {"atype": int(bits[38:43], 2), "virt": whole and bits[269] == "1",
+                                        "off": whole and bits[259] == "1" and int(bits[253:259], 2) < 60}
+
+
 def listen(d):
     """Stay connected to the decoder's output port and count message lines."""
     s = d["serial"]
-    uat = is_uat(d)
+    uat, ais = is_uat(d), d.get("service") == "ais-catcher"
     while True:
         try:
             with socket.create_connection(("127.0.0.1", d["feed_port"]), timeout=10) as c:
@@ -90,6 +111,8 @@ def listen(d):
                         if not line or (uat and line.startswith(b"!")):
                             continue
                         n += 1
+                        if ais:
+                            aid_heard(line)
                         if uat:
                             if line.startswith(b"+"):
                                 up += 1
@@ -568,6 +591,49 @@ def _load_json(path):
         return None
 
 
+# FlightAware's decoder comes with a list of aircraft types for its own map (SkyAware), so an
+# aircraft's type is known without asking the internet. It's split into files by address:
+# A1.json has the aircraft starting with A1, or says which longer names to look under.
+TYPE_DB = "/usr/share/skyaware/html/db"
+_types = {"files": {}, "hex": {}, "desc": None}
+
+
+def _type_file(name):
+    data = _types["files"].get(name)
+    if data is None:
+        data = _types["files"][name] = _load_json(os.path.join(TYPE_DB, name + ".json")) or {}
+    return data
+
+
+def aircraft_type(hexid):
+    """(type code, ICAO description) for an aircraft's address, such as ("C172", "L1P"). Empty when unknown."""
+    hexid = hexid.upper()
+    if not re.fullmatch(r"[0-9A-F]{6}", hexid):
+        return "", ""
+    known = _types["hex"].get(hexid)
+    if known:
+        return known
+    rec = {}
+    for n in range(1, 6):
+        part = _type_file(hexid[:n])
+        if hexid[n:] in part:
+            rec = part[hexid[n:]]
+            break
+        if hexid[:n + 1] not in part.get("children", ()):
+            break
+    code = str(rec.get("t") or "").upper()
+    if len(_types["hex"]) > 20000:
+        _types["hex"].clear()
+    known = _types["hex"][hexid] = code, str(rec.get("desc") or type_desc(code))
+    return known
+
+
+def type_desc(code):
+    if _types["desc"] is None:
+        _types["desc"] = _load_json(os.path.join(TYPE_DB, "aircraft_types", "icao_aircraft_types.json")) or {}
+    return str((_types["desc"].get(code) or {}).get("desc") or "")
+
+
 def map_aircraft():
     out = []
     for d in DONGLES:
@@ -580,10 +646,13 @@ def map_aircraft():
             if "lat" not in a or "lon" not in a or a.get("seen_pos", 0) > 60:
                 continue
             alt = a.get("alt_baro", a.get("alt_geom"))
+            code, desc = aircraft_type(a.get("hex", ""))
             out.append({"hex": a.get("hex", ""), "flight": (a.get("flight") or "").strip(),
                         "lat": a["lat"], "lon": a["lon"], "alt": alt,
                         "gs": a.get("gs"), "track": a.get("track"),
-                        "squawk": a.get("squawk"), "seen": a.get("seen"), "src": src})
+                        "squawk": a.get("squawk"), "seen": a.get("seen"), "src": src,
+                        "t": a.get("t") or code, "desc": desc, "cat": a.get("category") or "",
+                        "vr": a.get("baro_rate", a.get("geom_rate"))})
     return out
 
 
@@ -640,7 +709,8 @@ def map_ships():
                           "status": NAV_STATUS[status] if 0 <= status < 16 else "",
                           "age": row[9], "name": (g(1) or "").strip(),
                           "callsign": (g(2) or "").strip(), "dest": (g(3) or "").strip(),
-                          "kind": ship_kind(row[0], g(4))})
+                          "kind": ship_kind(row[0], g(4)), "type": g(4), "nav": status,
+                          "len": (g(6) or 0) + (g(7) or 0) or None, "aid": aids.get(row[0])})
         _ships_cache["ok"] = now
     except Exception:
         # keep showing the last good list for 2 minutes if AIS-catcher hiccups
@@ -978,6 +1048,51 @@ def get_lib(name):
         return None, ctype
     _save(path, data)
     return data, ctype
+
+
+# The map's symbols are CommsUnit's, from the symbols folder of this project (GPL v3, see its README).
+# Like Leaflet they're downloaded once and kept, and only used if they're exactly the files this
+# version expects. Without them the map draws its own simple shapes.
+SYMBOLS = {  # name -> (sha256, content type)
+    "mapdraw.js": ("b7ccbf4c320fcec38cc41a6e6a3d5fc79556e40e54ea56536bab7d5667430ca9", "application/javascript"),
+    "mapdraw.css": ("8aaf3f7d3f5715172e00ee7d01aec9803a9ae54fff91ccea4f4d8f7aa443ab94", "text/css"),
+    "aircraft.js": ("473310c9e8ff5d267669bbe272409180b765f2e1376414255304d796ef2bfadd", "application/javascript"),
+    "sym0.png": ("b22875a93e0a114b4d4e6da1089349fabfc82cf0ceff78b5f3e2d72ef357847f", "image/png"),
+    "sym1.png": ("cbc5d527fb3d063637a89ad06af5d923f6fcc9e616a8801e2be0aeb502d75d12", "image/png"),
+    "sym2.png": ("97c73ed53e93a35a2be00ce84abf82c7e6fc4772388e1efd3c120c6ce594c4a5", "image/png"),
+}
+_symbols = {}                 # name -> data, filled only when every file is here
+
+
+def load_symbol(name):
+    """One symbol file, from the cache or GitHub. Raises OSError or ValueError if the right one can't be had."""
+    sha = SYMBOLS[name][0]
+    path = os.path.join(CACHE_DIR, "lib", sha[:12] + "-" + name)
+    good = lambda data: hashlib.sha256(data).hexdigest() == sha
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+        if good(data):
+            return data
+    except OSError:
+        pass
+    data = _fetch(RAW_BASE + "main/symbols/" + name)
+    if not good(data):                      # GitHub's file cache can be a few minutes behind
+        data = _fetch(update_src() + "symbols/" + name)
+    if not good(data):
+        raise ValueError("%s isn't the expected file" % name)
+    _save(path, data)
+    return data
+
+
+def symbols_loop():
+    """In the background, so a page never waits for a download."""
+    while True:
+        try:
+            _symbols.update({n: load_symbol(n) for n in SYMBOLS})
+            return
+        except (urllib.error.URLError, OSError, ValueError):
+            time.sleep(60)
 
 
 def cache_info():
@@ -2790,16 +2905,21 @@ MAP_PAGE = r"""<!DOCTYPE html>
 <title>SkyHarbor map</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <link rel="stylesheet" href="lib/leaflet.css">
+<link rel="stylesheet" href="lib/mapdraw.css?v=__VERSION__">
 <script src="lib/leaflet.js"></script>
 <style>
 :root{--bg:#14181d;--card:#1f252c;--txt:#e8ecf0;--dim:#93a0ad;
---adsb:#4ea3ff;--uat:#e0a020;--ship:#2fc4a8;--fixed:#b48cff;--aprs:#ff6fb5;--drone:#c6e94c;--red:#d9443a}
+--adsb:#4ea3ff;--uat:#e0a020;--ship:#2fc4a8;--fixed:#b48cff;--aprs:#ff6fb5;--drone:#c6e94c;--red:#d9443a;
+--muted:var(--dim);--mono:ui-monospace,Consolas,monospace;--body:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;--display:var(--body)}
 *{box-sizing:border-box}
 html,body{height:100%;margin:0;background:var(--bg);color:var(--txt);
 font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
 body{display:flex;flex-direction:column}
 __BAR_CSS__
-#map{flex:1;background:#0e1114}
+#mapBox{flex:1;background:#0e1114}
+#mapBox.nolabels .lab{display:none}
+#mapBox.still *{animation:none!important}
+.symbols .sw{display:none}
 .leaflet-tile-pane{filter:invert(1) hue-rotate(180deg) brightness(.85) contrast(.9) saturate(.5)}
 #legend{position:absolute;z-index:1000;right:10px;bottom:24px;background:rgba(31,37,44,.94);
 border-radius:12px;padding:10px 14px;font-size:14px;min-width:190px;box-shadow:0 2px 10px rgba(0,0,0,.5)}
@@ -2830,7 +2950,7 @@ color:var(--txt);text-shadow:0 0 3px #000,0 0 3px #000}
 </style></head><body>
 __BAR__
 <div id="emerg" role="alert"></div>
-<div id="map"></div>
+<div id="mapBox"></div>
 <div id="err">Lost contact with the Pi - retrying...</div>
 <div id="legend">
  <label><input type="checkbox" id="t1090" checked><span class="sw" style="background:var(--adsb)"></span>Aircraft 1090<span class="n" id="n1090">0</span></label>
@@ -2840,15 +2960,28 @@ __BAR__
  <label id="laprs" hidden><input type="checkbox" id="taprs" checked><span class="sw" style="background:var(--aprs)"></span>APRS stations<span class="n" id="naprs">0</span></label>
  <label id="ldrone" hidden><input type="checkbox" id="tdrone" checked><span class="sw" style="background:var(--drone)"></span>Drones<span class="n" id="ndrone">0</span></label>
  <label><input type="checkbox" id="tlbl" checked>Labels</label>
+ <label id="llight" hidden><input type="checkbox" id="tlight" checked>Lights and motion</label>
  <div id="cache" class="cachel"></div>
 </div>
 <script>
-const map = L.map('map', {zoomControl:true, worldCopyJump:true}).setView(__CENTER__);
+// What CommsUnit's drawing code (symbols/mapdraw.js, GPL v3) expects to find on the page.
+const UNITS = 'mi', TOKEN = '__VERSION__', HL = new Set(), ACS = new Map(), DEMO = {};
+const TACT = {of: () => null, label: e => e.label};
+const CONTROLS = {'#mapNightLights':{checked:true}, '#mapAtonFlash':{checked:true}, '#mapLightBr':{value:70}, '#mapWxLab':{checked:false}};
+const $ = s => CONTROLS[s] || null;
+</script>
+<script src="lib/mapdraw.js?v=__VERSION__"></script>
+<script src="lib/aircraft.js?v=__VERSION__"></script>
+<script>
+// Without the symbols (not downloaded yet), the map uses the simple shapes below.
+const SYM = (() => { try { return !!MAPDRAW && !!acSymbol; } catch(e) { return false; } })();
+const map = L.map('mapBox', {zoomControl:true, worldCopyJump:true}).setView(__CENTER__);
 // OpenStreetMap's standard map (no key needed) through the Pi's tile cache,
 // darkened in CSS to match SkyHarbor
 L.tileLayer('tiles/{z}/{x}/{y}.png', {
   maxZoom: 19,
   attribution:'&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'}).addTo(map);
+let last = null;             // the newest map.json, to draw again after zooming
 const layers = {a1090:L.layerGroup().addTo(map), uat:L.layerGroup().addTo(map),
   ship:L.layerGroup().addTo(map), fixed:L.layerGroup(), aprs:L.layerGroup().addTo(map), drone:L.layerGroup().addTo(map),
   emerg:L.layerGroup().addTo(map)};      // no checkbox: an emergency always shows
@@ -2860,11 +2993,44 @@ for (const [id, k] of Object.entries(toggles)) {
     try { localStorage.setItem('sh_'+id, el.checked ? '1' : '0'); } catch(e) {} };
   el.addEventListener('change', apply); apply();
 }
-const lblBox = document.getElementById('tlbl');
-lblBox.addEventListener('change', () => document.getElementById('map').classList.toggle('nolbl', !lblBox.checked));
+const mapBox = document.getElementById('mapBox'), lblBox = document.getElementById('tlbl');
+lblBox.addEventListener('change', () => { mapBox.classList.toggle('nolbl', !lblBox.checked); mapBox.classList.toggle('nolabels', !lblBox.checked); });
+if (SYM) {
+  MAPDRAW.follow = null;
+  MAPDRAW.sz = () => Math.round(Math.min(44, Math.max(18, 26 + (map.getZoom() - 10) * 2)));   // bigger as you zoom in
+  document.body.classList.add('symbols');
+  document.getElementById('llight').hidden = false;
+  const box = document.getElementById('tlight');
+  try { box.checked = localStorage.getItem('sh_tlight') !== '0'; } catch(e) {}
+  const set = () => { for (const c of ['aclights', 'acnav', 'shnav', 'contrails']) mapBox.classList.toggle(c, box.checked);
+    mapBox.classList.toggle('still', !box.checked); CONTROLS['#mapAtonFlash'].checked = box.checked; };
+  box.addEventListener('change', () => { set(); try { localStorage.setItem('sh_tlight', box.checked ? '1' : '0'); } catch(e) {} });
+  set(); map.on('zoomend', () => { if (last) render(last); });
+} else setInterval(async () => {      // they may have arrived since
+  try { if ((await Promise.all(['mapdraw.js', 'aircraft.js'].map(n => fetch('lib/' + n)))).every(r => r.ok)) location.reload(); } catch(e) {}
+}, 60000);
 document.head.insertAdjacentHTML('beforeend','<style>.nolbl .lbl:not(.emlbl){display:none}</style>');
 
 function esc(s){return String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
+// CommsUnit's icon for something on the map. ents keeps what its code remembers between updates, such as a ship's last heading.
+const ents = {};
+function symIcon(key, e) { return MAPDRAW.icon(ents[key] = Object.assign(ents[key] || {}, e, {key})); }
+function acIcon(key, a, name) {
+  const ic = symIcon(key, Object.assign(acSymbol(a), {ac:true, hex:a.hex, label:name, lat:a.lat, lon:a.lon, sq:a.squawk, vr:a.vr, speed:a.gs, course:a.track,
+    alt:a.alt === 'ground' ? 0 : typeof a.alt === 'number' ? Math.round(a.alt) : null, gnd:a.alt === 'ground'}));
+  if (EMERG[a.squawk]) ic.options.html = ic.options.html.replace('>' + a.squawk + '</span>', '>' + a.squawk + ' ' + EMERG[a.squawk] + '</span>');
+  return ic;
+}
+function shipIcon(key, s) {
+  return symIcon(key, {ship:true, mmsi:s.mmsi, label:s.name || String(s.mmsi), name:s.name, type:s.type, status:s.nav, len:s.len, sog:s.sog, cog:s.cog, hdg:s.heading, lat:s.lat, lon:s.lon});
+}
+function buoyIcon(key, s) {
+  const a = s.aid || {}, v = / \[V\]$/;       // AIS-catcher marks a virtual one, which isn't really there, with [V]
+  return symIcon(key, {aton:true, mmsi:s.mmsi, label:(s.name || '').replace(v, ''), atype:a.atype, off:!!a.off, virt:!!a.virt || v.test(s.name || '')});
+}
+function aprsIcon(key, p) {
+  return symIcon(key, {label:p.call, obj:!!p.src && p.src !== p.call, rf:true, symT:(p.symbol || '')[0] || '/', symC:(p.symbol || '')[1] || '.', speed:p.speed, course:p.course, lat:p.lat, lon:p.lon});
+}
 const PLANE = c => `<path d="M12 2 L13.6 9 L21 13 L21 14.6 L13.6 12.6 L13.2 18.4 L15.6 20.2 L15.6 21.6 L12 20.6 L8.4 21.6 L8.4 20.2 L10.8 18.4 L10.4 12.6 L3 14.6 L3 13 L10.4 9 Z" fill="${c}" stroke="#000" stroke-width=".8"/>`;
 const BOAT = c => `<path d="M12 2 L17 17 L12 14.5 L7 17 Z" fill="${c}" stroke="#000" stroke-width=".8"/>`;
 const STILL = c => `<circle cx="12" cy="12" r="5" fill="${c}" stroke="#000" stroke-width=".8"/>`;
@@ -2903,7 +3069,7 @@ function acPopup(a) {
   const tag = a.src === 'UAT' ? '<span class="tag" style="background:var(--uat)">UAT</span>' : '<span class="tag" style="background:var(--adsb)">1090</span>';
   return `<div class="pt">${esc(a.flight || a.hex.toUpperCase())}${tag}</div>
    <div class="pd">ICAO ${esc(a.hex.toUpperCase())}${a.squawk?' · squawk '+esc(a.squawk):''}${EMERG[a.squawk]?` <span class="emtxt">${EMERG[a.squawk]}</span>`:''}</div>
-   Altitude ${a.alt==='ground'?'on ground':fmt(a.alt,' ft')}<br>Speed ${fmt(a.gs,' kt')} · Track ${fmt(a.track,'°')}<br>
+   ${a.t ? 'Type '+esc(a.t)+'<br>' : ''}Altitude ${a.alt==='ground'?'on ground':fmt(a.alt,' ft')}<br>Speed ${fmt(a.gs,' kt')} · Track ${fmt(a.track,'°')}<br>
    <a href="https://globe.adsbexchange.com/?icao=${esc(a.hex.replace('~',''))}" target="_blank" rel="noopener">ADS-B Exchange</a> ·
    <a href="https://www.flightaware.com/live/modes/${esc(a.hex.replace('~',''))}/redirect" target="_blank" rel="noopener">FlightAware</a>`;
 }
@@ -2937,17 +3103,22 @@ function dronePopup(d) {
 const droneName = d => d.idt ? '…' + d.id.slice(-6) : 'Drone';
 // Keep one marker per object and move it, so open popups stay open.
 const markers = {};
+// An icon that hasn't changed is left alone, so its lights and rotors don't start over.
+const look = ic => ic.options.className + ic.options.html.replace(/animation-delay:[^;"]*|\bid="[^"]*"|url\(#[^)]*\)/g, '');
 function upsert(key, layer, ll, ic, popup) {
   let m = markers[key];
   if (!m) { m = markers[key] = L.marker(ll, {icon: ic}).bindPopup(popup); m._layer = layer; layer.addLayer(m); }
   else {
     if (m._layer !== layer) { m._layer.removeLayer(m); layer.addLayer(m); m._layer = layer; }
-    m.setLatLng(ll); m.setIcon(ic); m.setPopupContent(popup);
+    m.setLatLng(ll); m.setPopupContent(popup);
+    if (look(ic) !== m._look) m.setIcon(ic);
   }
-  m._seen = true;
+  m._look = look(ic); m._seen = true;
+  if (ic._lamp) LAMPS.add(m.getElement() && m.getElement().querySelector('.lamp'), ic._lamp, key);
 }
 let centred = __CENTRED__, home = null;
 function render(j) {
+  last = j;
   if (j.station && !home) {
     home = L.circleMarker([j.station.lat, j.station.lon], {radius:6, color:'#fff', weight:2, fillColor:'#d9443a', fillOpacity:1})
       .bindPopup('<div class="pt">SkyHarbor station</div>').addTo(map);
@@ -2962,11 +3133,11 @@ function render(j) {
     const name = a.flight || a.hex.toUpperCase(), label = name + (uat ? ' UAT' : ''), key = 'a' + a.src + a.hex;
     if (EMERG[a.squawk]) {
       em.push({a, name, key});
-      upsert(key, layers.emerg, [a.lat, a.lon], emIcon(a, name), acPopup(a)); markers[key].setZIndexOffset(10000);
+      upsert(key, layers.emerg, [a.lat, a.lon], SYM ? acIcon(key, a, name) : emIcon(a, name), acPopup(a)); markers[key].setZIndexOffset(10000);
       continue;
     }
     upsert(key, uat ? layers.uat : layers.a1090, [a.lat, a.lon],
-      icon(PLANE, uat ? '#e0a020' : '#4ea3ff', a.track, label, uat ? 'uatlbl' : ''), acPopup(a)); markers[key].setZIndexOffset(0);
+      SYM ? acIcon(key, a, label) : icon(PLANE, uat ? '#e0a020' : '#4ea3ff', a.track, label, uat ? 'uatlbl' : ''), acPopup(a)); markers[key].setZIndexOffset(0);
   }
   for (const s of j.ships) {
     s.fixed = s.kind === 'Base station' || s.kind === 'Aid to navigation';
@@ -2975,7 +3146,7 @@ function render(j) {
     const shape = s.fixed ? FIXED : (moving ? BOAT : STILL);
     const rot = moving ? (s.cog ?? s.heading ?? 0) : 0;
     upsert('s' + s.mmsi, s.fixed ? layers.fixed : layers.ship, [s.lat, s.lon],
-      icon(shape, s.fixed ? '#b48cff' : '#2fc4a8', rot, s.name || (s.fixed ? '' : String(s.mmsi))), shipPopup(s));
+      SYM && s.kind !== 'Base station' ? (s.fixed ? buoyIcon : shipIcon)('s' + s.mmsi, s) : icon(shape, s.fixed ? '#b48cff' : '#2fc4a8', rot, s.name || (s.fixed ? '' : String(s.mmsi))), shipPopup(s));
   }
   document.getElementById('laprs').hidden = !j.aprs_on;
   let naprs = 0;
@@ -2983,18 +3154,18 @@ function render(j) {
     naprs++;
     const moving = p.speed !== null && p.speed >= 2;
     upsert('p' + p.call, layers.aprs, [p.lat, p.lon],
-      icon(moving ? APRSMOV : APRSFIX, '#ff6fb5', moving ? (p.course || 0) : 0, p.call), aprsPopup(p));
+      SYM ? aprsIcon('p' + p.call, p) : icon(moving ? APRSMOV : APRSFIX, '#ff6fb5', moving ? (p.course || 0) : 0, p.call), aprsPopup(p));
   }
   document.getElementById('naprs').textContent = naprs;
   document.getElementById('ldrone').hidden = !j.drones_on;
   for (const d of (j.drones || [])) {
-    upsert('d' + d.id, layers.drone, [d.lat, d.lon], icon(DRONE, d.status === 'emergency' ? '#ff5a4d' : '#c6e94c', 0, droneName(d)), dronePopup(d));
-    markers['d' + d.id].setOpacity(d.age > 15 ? .5 : 1);
-    if (d.pilot) upsert('o' + d.id, layers.drone, [d.pilot.lat, d.pilot.lon], icon(PILOT, '#c6e94c', 0, PWHAT[d.pilot.kind]),
+    upsert('d' + d.id, layers.drone, [d.lat, d.lon], SYM ? symIcon('d' + d.id, {drone:true, label:droneName(d), status:d.status, lost:d.age > 15}) : icon(DRONE, d.status === 'emergency' ? '#ff5a4d' : '#c6e94c', 0, droneName(d)), dronePopup(d));
+    markers['d' + d.id].setOpacity(d.age > 15 && !SYM ? .5 : 1);
+    if (d.pilot) upsert('o' + d.id, layers.drone, [d.pilot.lat, d.pilot.lon], icon(PILOT, SYM ? '#b07cf7' : '#c6e94c', 0, PWHAT[d.pilot.kind]),
       `<div class="pt">${esc(PWHAT[d.pilot.kind])}</div><div class="pd">of drone ${esc(droneName(d))}, as the drone reports it</div>`);
   }
   document.getElementById('ndrone').textContent = (j.drones || []).length;
-  for (const k in markers) if (!markers[k]._seen) { markers[k]._layer.removeLayer(markers[k]); delete markers[k]; }
+  for (const k in markers) if (!markers[k]._seen) { markers[k]._layer.removeLayer(markers[k]); delete markers[k]; delete ents[k]; }
   banner(em);
   document.getElementById('n1090').textContent = n1090;
   document.getElementById('nuat').textContent = nuat;
@@ -3262,8 +3433,10 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path.startswith("/tiles/"):
             self.send_tile()
             return
-        elif self.path.split("?")[0] in ("/lib/leaflet.js", "/lib/leaflet.css"):
-            body, ctype = get_lib(self.path.split("?")[0][5:])
+        elif self.path.split("?")[0] in ("/lib/leaflet.js", "/lib/leaflet.css") \
+                or os.path.basename(self.path.split("?")[0]) in SYMBOLS:   # CommsUnit's code asks for /sym0.png
+            name = os.path.basename(self.path.split("?")[0])
+            body, ctype = (_symbols.get(name), SYMBOLS[name][1]) if name in SYMBOLS else get_lib(name)
             if body is None:
                 self.send_error(503, "Map software not cached yet and the Pi can't reach the internet")
                 return
@@ -3425,6 +3598,7 @@ if __name__ == "__main__":
     cache_init()
     threading.Thread(target=update_loop, daemon=True).start()
     threading.Thread(target=range_loop, daemon=True).start()
+    threading.Thread(target=symbols_loop, daemon=True).start()
     drones_start()
     for d in DONGLES:
         threading.Thread(target=aprs_listen if d["service"] == APRS_SERVICE else listen, args=(d,), daemon=True).start()

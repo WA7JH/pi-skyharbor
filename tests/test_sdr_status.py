@@ -2,6 +2,7 @@
 
 Nothing here touches real USB hubs, services or the network.
 """
+import hashlib
 import io
 import json
 import os
@@ -264,6 +265,70 @@ class AircraftList(unittest.TestCase):
         ac = {"aircraft": [{"hex": "a1b2c3", "lat": 47.6, "lon": -122.6, "squawk": "7700"}, {"hex": "a1b2c4", "lat": 47.6, "lon": -122.6}]}
         with mock.patch.object(s, "DONGLES", [{"serial": "1", "aircraft_json": "x"}]), mock.patch.object(s, "_load_json", return_value=ac):
             self.assertEqual([a["squawk"] for a in s.map_aircraft()], ["7700", None])
+
+
+class Symbols(unittest.TestCase):
+    ROOT = os.path.dirname(os.path.abspath(s.__file__))
+
+    def test_checksums_match_the_files(self):
+        for n, (sha, _) in s.SYMBOLS.items():
+            with open(os.path.join(self.ROOT, "symbols", n), "rb") as f:
+                self.assertEqual(hashlib.sha256(f.read()).hexdigest(), sha, n)
+
+    def test_only_the_expected_file_is_used(self):
+        with mock.patch.object(s, "CACHE_DIR", tempfile.mkdtemp()), mock.patch.object(s, "update_src", return_value="x/"):
+            with mock.patch.object(s, "_fetch", return_value=b"something else"), self.assertRaises(ValueError):
+                s.load_symbol("aircraft.js")
+            with open(os.path.join(self.ROOT, "symbols", "aircraft.js"), "rb") as f:
+                good = f.read()
+            with mock.patch.object(s, "_fetch", side_effect=[b"an old copy", good]), mock.patch.dict(s._cache, writable=True):
+                self.assertEqual(s.load_symbol("aircraft.js"), good)
+            with mock.patch.object(s, "_fetch", side_effect=OSError):       # offline: from the Pi's own copy
+                self.assertEqual(s.load_symbol("aircraft.js"), good)
+
+
+class AircraftType(unittest.TestCase):
+    def setUp(self):
+        d = tempfile.mkdtemp()
+        os.mkdir(os.path.join(d, "aircraft_types"))
+        for name, data in (("A", {"children": ["A1"]}), ("A1", {"B2C3": {"t": "PC12"}, "children": ["A10"]}), ("A10", {"001": {"desc": "H1T"}}),
+                           ("aircraft_types/icao_aircraft_types", {"PC12": {"desc": "L1T"}})):
+            with open(os.path.join(d, name + ".json"), "w") as f:
+                json.dump(data, f)
+        for p in (mock.patch.object(s, "TYPE_DB", d), mock.patch.dict(s._types, files={}, hex={}, desc=None)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_lookup(self):
+        self.assertEqual(s.aircraft_type("a1b2c3"), ("PC12", "L1T"))
+        self.assertEqual(s.aircraft_type("A10001"), ("", "H1T"))
+        for h in ("A1FFFF", "C00001", "~A1B2C3", "../../x", ""):
+            self.assertEqual(s.aircraft_type(h), ("", ""), h)
+
+
+class Buoys(unittest.TestCase):
+    def setUp(self):
+        p = mock.patch.dict(s.aids, clear=True)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def report(self, atype, second=60, off=0, virt=0, mmsi=993672001):
+        bits = "010101" + "00" + format(mmsi, "030b") + format(atype, "05b") + "0" * 210 + format(second, "06b") + str(off) + "0" * 9 + str(virt) + "00"
+        v = [int(bits[i:i + 6].ljust(6, "0"), 2) for i in range(0, len(bits), 6)]
+        return b"!AIVDM,1,1,,A," + bytes(x + 48 if x < 40 else x + 56 for x in v) + b",0*00"
+
+    def test_type(self):
+        s.aid_heard(self.report(25))
+        self.assertEqual(s.aids[993672001], {"atype": 25, "virt": False, "off": False})
+        s.aid_heard(self.report(24, second=30, off=1, virt=1))
+        self.assertEqual(s.aids[993672001], {"atype": 24, "virt": True, "off": True})
+        s.aid_heard(self.report(24, off=1))                # no GPS time: "off position" means nothing
+        self.assertFalse(s.aids[993672001]["off"])
+
+    def test_other_lines(self):
+        for line in (b"!AIVDM,1,1,,A,15M67F,0*00", b"!AIVDM,2,2,1,A,E8,2*00", b"!AIVDM,1,1,,A,E,0*00", b"", b"$GPGGA,1", b"!AIVDM,1,1,,A,,0*00"):
+            s.aid_heard(line)
+        self.assertEqual(s.aids, {})
 
 
 class DroneList(unittest.TestCase):
