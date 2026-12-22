@@ -35,7 +35,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = 8095
-VERSION = "2.4.4"
+VERSION = "2.5.0"
 
 # One entry per dongle, matched by the serial number written to its EEPROM.
 # The installer writes /opt/sdr-status/dongles.json; these are the defaults.
@@ -2815,10 +2815,21 @@ border-radius:12px;padding:10px 14px;font-size:14px;min-width:190px;box-shadow:0
 .lbl{position:absolute;left:22px;top:3px;white-space:nowrap;font-size:11px;font-weight:600;
 color:var(--txt);text-shadow:0 0 3px #000,0 0 3px #000}
 .uatlbl{color:var(--uat)}
+#emerg{display:flex;flex-direction:column;background:#5a1414;border-bottom:2px solid var(--red)}
+#emerg:empty{display:none}
+#emerg div{display:flex;align-items:center;flex-wrap:wrap;gap:6px 14px;padding:8px 16px;font-size:16px;font-weight:600}
+#emerg b{background:var(--red);color:#fff;border-radius:6px;padding:2px 10px}
+#emerg button{margin-left:auto;min-height:36px;padding:0 14px;border-radius:8px;border:1px solid #ffb4b4;background:none;color:#fff;font:600 14px inherit;font-family:inherit;cursor:pointer}
+.lbl.emlbl{left:34px;top:6px;font-size:13px;font-weight:700;color:#fff;background:var(--red);border-radius:4px;padding:1px 6px;text-shadow:none}
+.emring{position:absolute;left:-10px;top:-10px;width:56px;height:56px;border:3px solid #ff5a4d;border-radius:50%;animation:emring 1s ease-in-out infinite alternate}
+@keyframes emring{from{opacity:1}to{opacity:.35}}
+@media (prefers-reduced-motion:reduce){.emring{animation:none}}
+.emtxt{color:#ff8a80;font-weight:700}
 .cachel{color:var(--dim);font-size:12px;padding-top:6px;border-top:1px solid #2c343d;margin-top:4px}
 .leaflet-container a{color:#7cc4ff}
 </style></head><body>
 __BAR__
+<div id="emerg" role="alert"></div>
 <div id="map"></div>
 <div id="err">Lost contact with the Pi - retrying...</div>
 <div id="legend">
@@ -2839,7 +2850,8 @@ L.tileLayer('tiles/{z}/{x}/{y}.png', {
   maxZoom: 19,
   attribution:'&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'}).addTo(map);
 const layers = {a1090:L.layerGroup().addTo(map), uat:L.layerGroup().addTo(map),
-  ship:L.layerGroup().addTo(map), fixed:L.layerGroup(), aprs:L.layerGroup().addTo(map), drone:L.layerGroup().addTo(map)};
+  ship:L.layerGroup().addTo(map), fixed:L.layerGroup(), aprs:L.layerGroup().addTo(map), drone:L.layerGroup().addTo(map),
+  emerg:L.layerGroup().addTo(map)};      // no checkbox: an emergency always shows
 const toggles = {t1090:'a1090', tuat:'uat', tship:'ship', tfixed:'fixed', taprs:'aprs', tdrone:'drone'};
 for (const [id, k] of Object.entries(toggles)) {
   const el = document.getElementById(id);
@@ -2850,7 +2862,7 @@ for (const [id, k] of Object.entries(toggles)) {
 }
 const lblBox = document.getElementById('tlbl');
 lblBox.addEventListener('change', () => document.getElementById('map').classList.toggle('nolbl', !lblBox.checked));
-document.head.insertAdjacentHTML('beforeend','<style>.nolbl .lbl{display:none}</style>');
+document.head.insertAdjacentHTML('beforeend','<style>.nolbl .lbl:not(.emlbl){display:none}</style>');
 
 function esc(s){return String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
 const PLANE = c => `<path d="M12 2 L13.6 9 L21 13 L21 14.6 L13.6 12.6 L13.2 18.4 L15.6 20.2 L15.6 21.6 L12 20.6 L8.4 21.6 L8.4 20.2 L10.8 18.4 L10.4 12.6 L3 14.6 L3 13 L10.4 9 Z" fill="${c}" stroke="#000" stroke-width=".8"/>`;
@@ -2866,11 +2878,31 @@ function icon(shape, color, rot, label, lblClass) {
   const lbl = label ? `<span class="lbl ${lblClass||''}">${esc(label)}</span>` : '';
   return L.divIcon({className:'ico', html:`<div style="position:relative">${svg}${lbl}</div>`, iconSize:[24,24], iconAnchor:[12,12], popupAnchor:[0,-10]});
 }
+// The three squawk codes that mean trouble.
+const EMERG = {'7500':'Hijacking', '7600':'Radio failure', '7700':'Emergency'};
+function emIcon(a, name) {
+  const svg = `<svg width="36" height="36" viewBox="0 0 24 24" style="transform:rotate(${a.track||0}deg)">${PLANE('#ff5a4d')}</svg>`;
+  return L.divIcon({className:'ico', html:`<div style="position:relative"><span class="emring"></span>${svg}<span class="lbl emlbl">${esc(name)} · ${esc(a.squawk)} ${EMERG[a.squawk]}</span></div>`,
+    iconSize:[36,36], iconAnchor:[18,18], popupAnchor:[0,-16]});
+}
+// The banner: one line for each aircraft, even if both receivers hear it. Rewritten only when it changes.
+let emHtml = '';
+function banner(list) {
+  const seen = new Set(), one = list.filter(e => !seen.has(e.a.hex) && seen.add(e.a.hex));
+  const html = one.slice(0, 3).map(e => `<div><b>${esc(e.a.squawk)} ${EMERG[e.a.squawk]}</b><span>${esc(e.name)}</span><button type="button" data-em="${esc(e.key)}">Show on map</button></div>`).join('')
+    + (one.length > 3 ? `<div>and ${one.length - 3} more</div>` : '');
+  if (html === emHtml) return;
+  document.getElementById('emerg').innerHTML = emHtml = html; map.invalidateSize();
+}
+document.getElementById('emerg').addEventListener('click', e => {
+  const b = e.target.closest('button[data-em]'), m = b && markers[b.dataset.em]; if (!m) return;
+  map.setView(m.getLatLng(), Math.max(map.getZoom(), 10)); m.openPopup();
+});
 const fmt = (v, u) => v === null || v === undefined ? '-' : (typeof v === 'number' ? Math.round(v).toLocaleString() : esc(v)) + (u||'');
 function acPopup(a) {
   const tag = a.src === 'UAT' ? '<span class="tag" style="background:var(--uat)">UAT</span>' : '<span class="tag" style="background:var(--adsb)">1090</span>';
   return `<div class="pt">${esc(a.flight || a.hex.toUpperCase())}${tag}</div>
-   <div class="pd">ICAO ${esc(a.hex.toUpperCase())}${a.squawk?' · squawk '+esc(a.squawk):''}</div>
+   <div class="pd">ICAO ${esc(a.hex.toUpperCase())}${a.squawk?' · squawk '+esc(a.squawk):''}${EMERG[a.squawk]?` <span class="emtxt">${EMERG[a.squawk]}</span>`:''}</div>
    Altitude ${a.alt==='ground'?'on ground':fmt(a.alt,' ft')}<br>Speed ${fmt(a.gs,' kt')} · Track ${fmt(a.track,'°')}<br>
    <a href="https://globe.adsbexchange.com/?icao=${esc(a.hex.replace('~',''))}" target="_blank" rel="noopener">ADS-B Exchange</a> ·
    <a href="https://www.flightaware.com/live/modes/${esc(a.hex.replace('~',''))}/redirect" target="_blank" rel="noopener">FlightAware</a>`;
@@ -2923,12 +2955,18 @@ function render(j) {
   }
   for (const k in markers) markers[k]._seen = false;
   let n1090 = 0, nuat = 0, nship = 0, nfixed = 0;
+  const em = [];
   for (const a of j.aircraft) {
     const uat = a.src === 'UAT';
     uat ? nuat++ : n1090++;
-    const label = (a.flight || a.hex.toUpperCase()) + (uat ? ' UAT' : '');
-    upsert('a' + a.src + a.hex, uat ? layers.uat : layers.a1090, [a.lat, a.lon],
-      icon(PLANE, uat ? '#e0a020' : '#4ea3ff', a.track, label, uat ? 'uatlbl' : ''), acPopup(a));
+    const name = a.flight || a.hex.toUpperCase(), label = name + (uat ? ' UAT' : ''), key = 'a' + a.src + a.hex;
+    if (EMERG[a.squawk]) {
+      em.push({a, name, key});
+      upsert(key, layers.emerg, [a.lat, a.lon], emIcon(a, name), acPopup(a)); markers[key].setZIndexOffset(10000);
+      continue;
+    }
+    upsert(key, uat ? layers.uat : layers.a1090, [a.lat, a.lon],
+      icon(PLANE, uat ? '#e0a020' : '#4ea3ff', a.track, label, uat ? 'uatlbl' : ''), acPopup(a)); markers[key].setZIndexOffset(0);
   }
   for (const s of j.ships) {
     s.fixed = s.kind === 'Base station' || s.kind === 'Aid to navigation';
@@ -2957,6 +2995,7 @@ function render(j) {
   }
   document.getElementById('ndrone').textContent = (j.drones || []).length;
   for (const k in markers) if (!markers[k]._seen) { markers[k]._layer.removeLayer(markers[k]); delete markers[k]; }
+  banner(em);
   document.getElementById('n1090').textContent = n1090;
   document.getElementById('nuat').textContent = nuat;
   document.getElementById('nship').textContent = nship;

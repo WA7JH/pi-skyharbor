@@ -2,6 +2,13 @@
 
 All notable changes to Pi SkyHarbor Feeder (formerly pi-sdr-feeder). Newest first.
 
+## 2.5.0 — 2026-12-22
+
+- **Emergency squawks stand out on the map.** An aircraft sending 7500 (hijacking), 7600 (radio failure) or 7700 (emergency) turns red and larger, with a flashing ring and a label that says what the code means. Before, the code was only in the popup.
+- **A red banner** at the top of the map names the aircraft. **Show on map** goes to it.
+- An emergency always shows, even with its aircraft layer or the labels turned off.
+- The code is what the aircraft sends. A pilot can set one by mistake, so it isn't proof of an emergency.
+
 ## 2.4.4 — 2026-12-22
 
 - **CommsUnit can now show how fast a drone is climbing or descending** when it reads this feeder's drone list, `http://PI:8095/map.json`. Each drone has its climb rate (`vr`) in feet a minute, or null when the drone doesn't send one.

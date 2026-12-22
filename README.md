@@ -171,6 +171,7 @@ Open `http://PI/`, or tap **Map** in the bar. One map shows everything your Pi h
 
 - **Blue planes:** aircraft on 1090 MHz.
 - **Amber planes marked UAT:** aircraft on 978 MHz.
+- **Large red planes with a ring:** aircraft sending an emergency code: 7500 (hijacking), 7600 (radio failure) or 7700 (emergency). A red banner names them too. They show even with their layer turned off.
 - **Teal arrows and dots:** ships (arrows are moving, dots are stopped or moored).
 - **Purple diamonds:** buoys and AIS base stations (off by default).
 - **Pink symbols:** APRS stations, and **lime quadcopters:** drones, if you've added those receivers.

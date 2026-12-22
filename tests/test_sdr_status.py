@@ -258,6 +258,14 @@ class Range(unittest.TestCase):
         self.assertEqual(s._range["A"]["prev"], {})
 
 
+class AircraftList(unittest.TestCase):
+    def test_squawk(self):
+        """The map highlights 7500, 7600 and 7700 by the code as text."""
+        ac = {"aircraft": [{"hex": "a1b2c3", "lat": 47.6, "lon": -122.6, "squawk": "7700"}, {"hex": "a1b2c4", "lat": 47.6, "lon": -122.6}]}
+        with mock.patch.object(s, "DONGLES", [{"serial": "1", "aircraft_json": "x"}]), mock.patch.object(s, "_load_json", return_value=ac):
+            self.assertEqual([a["squawk"] for a in s.map_aircraft()], ["7700", None])
+
+
 class DroneList(unittest.TestCase):
     """The drone list in map.json, which CommsUnit also reads."""
 
