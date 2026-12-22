@@ -2,6 +2,16 @@
 
 All notable changes to Pi SkyHarbor Feeder (formerly pi-sdr-feeder). Newest first.
 
+## 2.2.0 — 2026-12-22
+
+- **Plug in every dongle at once**, on a powered USB hub if you like, even if they all came with the same serial number (new ones are often all `00000001`). SkyHarbor now tells dongles apart by USB port instead of by serial.
+- **Give each its own number:** when dongles share a serial, Radio setup offers one button that numbers them `SKY00001`, `SKY00002` and so on. A radio that's already doing its job keeps its serial and keeps running.
+- **Set up several in one go:** choose a job for each dongle, then unplug and replug them once at the end. Radio setup shows which ones are still waiting for that.
+- **The installer** no longer asks for dongles one at a time. Plug them all in; it numbers any that match, then asks you to unplug the one for each job so it knows which is which. Spare dongles are left numbered, ready for Radio setup.
+- Every serial is read back from the dongle after it's written.
+- "Other SDRs detected" on the Status page lists every spare dongle, even when they share a serial.
+- On a powered hub, dongles stay powered while the Pi reboots, so a new serial needs the hub's own power unplugged too. The page and installer now say so.
+
 ## 2.1.0 — 2026-12-22
 
 - **Optional APRS receive** on 144.39 MHz, for builders with a spare dongle and a 2 m antenna. Install it with `sudo python3 /opt/sdr-status/sdr_status.py --setup-aprs`, plug in the dongle, and make it the **APRS** radio on the Radio setup page.

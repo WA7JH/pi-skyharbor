@@ -65,7 +65,7 @@ sudo bash install.sh
 Then answer the questions. The installer:
 
 - asks for your location, antenna height, and which networks you want
-- **labels your dongles**: it asks you to plug them in one at a time and writes a permanent ID into each one, so the software always uses the right radio whichever USB port it's in
+- **labels your dongles**: plug them all in at once (a powered USB hub is fine, and it doesn't matter if they share a serial number). It asks you to unplug the one for each job so it knows which is which, and writes a permanent ID into each, so the software always uses the right radio whichever USB port it's in
 - installs each network's **official** software and connects them all to one decoder
 - prints a summary with every link and ID you need, and saves it to `/root/pi-sdr-feeder-summary.txt`
 - reboots
@@ -117,7 +117,9 @@ Tap **Status** in the bar, or open `http://PI:8095/status`. Bookmark it on your 
 
 ### Radio setup: replacing or adding a dongle
 
-Open **Status → Radio setup** (or `http://PI:8095/radios`). Plug in the new dongle and it appears, highlighted, with buttons to make it the **Aircraft 1090**, **UAT 978** or **Ships AIS** radio. SkyHarbor asks first, writes the dongle's serial number, then tells you to unplug it and plug it back in (or offers to reboot the Pi). It only labels a dongle that isn't labelled yet, and won't while two dongles share a serial.
+Open **Status → Radio setup** (or `http://PI:8095/radios`). Plug in the new dongle and it appears, highlighted, with buttons to make it the **Aircraft 1090**, **UAT 978** or **Ships AIS** radio. SkyHarbor asks first, writes the dongle's serial number, then tells you to unplug it and plug it back in (or offers to reboot the Pi). It won't change a dongle that already has a job, unless another one shares its serial.
+
+**Several new dongles at once?** Plug them all in. New ones often share the serial `00000001`, so press **Give each its own number** and they become `SKY00001`, `SKY00002` and so on. Then choose a job for each, and unplug and replug them all once at the end. On a powered hub, unplug the hub from the Pi **and** from its own power for 5 seconds; a reboot isn't enough, because the hub keeps the dongles powered.
 
 ### Optional: APRS receive (144.39 MHz)
 
@@ -155,7 +157,8 @@ Running the installer again is safe. It offers your previous answers as defaults
 
 | Problem | Try |
 |---|---|
-| "Expected exactly 1 dongle" during labelling | Make sure only the one dongle is plugged in, then run the installer again. |
+| The installer finds fewer dongles than you plugged in | Check the USB cables and the hub's power supply, then press Enter to look again. |
+| A dongle still shows its old serial | It hasn't lost power. On a powered hub, unplug the hub from the Pi and from its own power for 5 seconds. |
 | A card on the status page stays red | That dongle isn't detected. Reseat the USB cable or try another port. A powered USB hub helps on a Pi 3. |
 | Amber "no signal" for aircraft | Check the antenna connection. Aircraft are almost always in range, so this usually means a cable or antenna problem. |
 | Amber "no signal" for ships | Normal if you're far from water or it's quiet. AIS traffic comes in bursts. |

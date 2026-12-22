@@ -11,6 +11,8 @@ Run as root once:  python3 sdr_status.py --setup   (sets up the Restart buttons)
 """
 import collections
 import csv
+import ctypes
+import ctypes.util
 import glob
 import html
 import json
@@ -19,6 +21,7 @@ import re
 import shutil
 import socket
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -26,7 +29,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = 8095
-VERSION = "2.1.0"
+VERSION = "2.2.0"
 
 # One entry per dongle, matched by the serial number written to its EEPROM.
 # The installer writes /opt/sdr-status/dongles.json; these are the defaults.
@@ -323,7 +326,8 @@ def status():
                 card["aircraft"], card["with_pos"] = c
         cards.append(card)
     known = {d["serial"] for d in DONGLES}
-    others = [{"serial": k or "(none)", **v} for k, v in usb.items() if k not in known]
+    others = [{"serial": u["eff"] or "(none)", "usb_port": u["usb_port"], "product": u["product"]}
+              for u in usb_list() if u["eff"] not in known]
     return {"host": socket.gethostname(), "time": time.strftime("%H:%M:%S"), "version": VERSION,
             "dongles": cards, "others": others,
             "can_restart": restart_ready(), "restartable": restart_labels(),
@@ -788,6 +792,12 @@ def restart_helper():
             except Exception as e:
                 print("label failed: %r" % e)
             continue
+        if n == NUMBER_REQUEST:
+            try:
+                write_radio_result(number_radios())
+            except Exception as e:
+                print("numbering failed: %r" % e)
+            continue
         if n == UPDATE_REQUEST:
             try:
                 install_update()
@@ -1028,6 +1038,11 @@ def install_update():
 # The Radio setup page labels a new dongle for a job by writing SkyHarbor's serial
 # number to it. Like the Restart buttons, the page only leaves a request; the root
 # helper checks it again and does the writing.
+#
+# New dongles often all carry the same factory serial (00000001). Dongles are therefore
+# told apart by USB port, never by serial, and number_radios() can give each one that
+# shares a serial its own number (SKY00001, SKY00002...). A dongle keeps reporting its old
+# serial until it loses power, so what was written is remembered in PENDING_FILE.
 DONGLES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dongles.json")
 JOBS = [
     {"id": "1090", "title": "Aircraft · 1090 MHz", "entry": {
@@ -1052,6 +1067,8 @@ def jobs_offered():
             or any(d.get("service") == j["entry"]["service"] for d in DONGLES)]
 LABEL_RE = re.compile(r"skyharbor-label\.(1090|978|ais|aprs)\.([0-9][0-9.-]{0,30})\.([0-9A-Za-z]{1,16}|none)$")
 REBOOT_REQUEST = "skyharbor-reboot"
+NUMBER_REQUEST = "skyharbor-number"
+PENDING_FILE = "/run/skyharbor/radios.json"      # written by root only; gone after a reboot
 RADIO_RESULT = "radio-result.json"
 _radio = {"requested": 0.0}
 
@@ -1064,45 +1081,90 @@ def job_serial(job):
     return job["entry"]["serial"]
 
 
+def load_pending():
+    try:
+        with open(PENDING_FILE) as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
 def usb_list():
-    """Every RTL-SDR on the USB bus, as a list (two can share a serial)."""
-    out = []
+    """Every RTL-SDR on the USB bus, as a list (two can share a serial).
+    "serial" is what it reports now, "pending" a serial written but waiting for a replug,
+    and "eff" the one that counts: pending if there is one, else serial."""
+    pend, out = load_pending(), []
     for dev in sorted(glob.glob("/sys/bus/usb/devices/*")):
         if (read(dev + "/idVendor"), read(dev + "/idProduct")) in RTL_IDS:
-            out.append({"serial": read(dev + "/serial") or "", "usb_port": os.path.basename(dev),
-                        "product": read(dev + "/product") or "RTL-SDR"})
+            port, node = os.path.basename(dev), "%s/%s" % (read(dev + "/busnum"), read(dev + "/devnum"))
+            serial = read(dev + "/serial") or ""
+            p = pend.get(port) or {}
+            # Replugging gives a dongle a new device number, which ends the wait.
+            pending = p.get("serial") if p.get("node") == node and p.get("serial") != serial else None
+            try:
+                in_use = os.path.basename(os.readlink("%s/%s:1.0/driver" % (dev, port))) == "usbfs"
+            except OSError:
+                in_use = False
+            out.append({"serial": serial, "pending": pending, "eff": pending or serial, "usb_port": port,
+                        "node": node, "in_use": in_use, "product": read(dev + "/product") or "RTL-SDR"})
     return out
+
+
+def radio_result():
+    try:
+        with open(os.path.join(RUN_DIR, RADIO_RESULT)) as f:
+            result = json.load(f)
+        return result if time.time() - result.get("time", 0) <= 1800 else None
+    except (OSError, ValueError):
+        return None
+
+
+def radio_busy(result):
+    """A request is under way: asked for lately, and no result since."""
+    asked = _radio["requested"]
+    return time.time() - asked < 180 and not (result and result.get("time", 0) >= asked)
 
 
 def radios_data():
     usb = usb_list()
-    counts = collections.Counter(u["serial"] for u in usb)
+    counts = collections.Counter(u["eff"] for u in usb)
     cards = {c["service"]: c for c in status()["dongles"]}
-    jobs, job_serials = [], set()
+    jobs, job_serials = [], {job_serial(j) for j in JOBS}
     for j in jobs_offered():
         s = job_serial(j)
-        job_serials.add(s)
         configured = any(d.get("service") == j["entry"]["service"] for d in DONGLES)
-        dev = next((u for u in usb if u["serial"] == s), None)
+        dev = next((u for u in usb if u["serial"] == s and not u["pending"]), None)
+        wait = next((u for u in usb if u["pending"] == s), None)
         c = cards.get(j["entry"]["service"])
         jobs.append({"id": j["id"], "title": j["title"], "short": JOB_SHORT[j["id"]], "serial": s, "service": j["entry"]["service"],
                      "configured": configured, "usb_port": dev["usb_port"] if dev else None,
-                     "product": dev["product"] if dev else None,
+                     "waiting_port": wait["usb_port"] if wait and not dev else None,
+                     "product": (dev or wait or {}).get("product"),
                      "state": c["state"] if c else ("amber" if dev else "red"),
                      "label": c["label"] if c else ("PLUGGED IN" if dev else "NOT PLUGGED IN")})
-    new = [u for u in usb if u["serial"] not in job_serials]
-    missing = [j["id"] for j in jobs if j["configured"] and not j["usb_port"]]
-    result = None
-    try:
-        with open(os.path.join(RUN_DIR, RADIO_RESULT)) as f:
-            result = json.load(f)
-        if time.time() - result.get("time", 0) > 1800:
-            result = None
-    except (OSError, ValueError):
-        pass
-    return {"jobs": jobs, "new": new, "dupes": sorted(s or "(none)" for s, n in counts.items() if n > 1),
+    new = [{"serial": u["eff"], "pending": bool(u["pending"]), "usb_port": u["usb_port"], "product": u["product"]}
+           for u in usb if u["eff"] not in job_serials]
+    missing = [j["id"] for j in jobs if j["configured"] and not j["usb_port"] and not j["waiting_port"]]
+    result = radio_result()
+    return {"jobs": jobs, "new": new,
+            "dupes": [{"serial": s or "(none)", "count": n} for s, n in sorted(counts.items()) if n > 1],
+            "waiting": sum(1 for u in usb if u["pending"]),
             "suggest": missing[0] if len(new) == 1 and len(missing) == 1 else None,
-            "can_label": restart_ready(), "busy": time.time() - _radio["requested"] < 60, "result": result}
+            "can_label": restart_ready(), "busy": radio_busy(result), "result": result}
+
+
+def _radio_request(name):
+    with lock:
+        if radio_busy(radio_result()):
+            return 429, "SkyHarbor is still writing to a dongle; try again in a moment"
+        before, _radio["requested"] = _radio["requested"], time.time()
+    try:
+        open(os.path.join(RESTART_DIR, name), "w").close()
+    except OSError:
+        _radio["requested"] = before
+        return 503, "Couldn't pass the request on"
+    return 200, "Writing to the dongle"
 
 
 def request_label(job_id, port):
@@ -1113,25 +1175,21 @@ def request_label(job_id, port):
     dev = next((u for u in usb if u["usb_port"] == port), None)
     if not job or not dev or not re.fullmatch(r"[0-9][0-9.-]{0,30}", port):
         return 400, "That dongle isn't plugged in any more"
-    serial = dev["serial"]
-    if serial in {job_serial(j) for j in JOBS}:
+    if dev["eff"] in {job_serial(j) for j in JOBS}:
         return 409, "That dongle is already labelled for a job"
-    if sum(1 for u in usb if u["serial"] == serial) > 1:
-        return 409, "Two dongles share serial %s. Unplug one, then label the other." % (serial or "(none)")
-    if any(u["serial"] == job_serial(job) for u in usb):
+    if any(u["eff"] == job_serial(job) for u in usb):
         return 409, "%s already has a radio plugged in. Unplug it first." % job["title"]
-    if not re.fullmatch(r"[0-9A-Za-z]{0,16}", serial):
+    if not re.fullmatch(r"[0-9A-Za-z]{0,16}", dev["eff"]):
         return 409, "That dongle's serial has unusual characters; label it with the installer instead"
-    with lock:
-        if time.time() - _radio["requested"] < 60:
-            return 429, "A label is already being written"
-        _radio["requested"] = time.time()
-    name = "skyharbor-label.%s.%s.%s" % (job["id"], port, serial or "none")
-    try:
-        open(os.path.join(RESTART_DIR, name), "w").close()
-    except OSError:
-        return 503, "Couldn't pass the request on"
-    return 200, "Writing the label"
+    return _radio_request("skyharbor-label.%s.%s.%s" % (job["id"], port, dev["eff"] or "none"))
+
+
+def request_number():
+    if not restart_ready():
+        return 503, "Radio setup isn't set up on this Pi yet"
+    if max(collections.Counter(u["eff"] for u in usb_list()).values(), default=0) < 2:
+        return 409, "Every dongle already has its own serial"
+    return _radio_request(NUMBER_REQUEST)
 
 
 def request_reboot():
@@ -1144,41 +1202,139 @@ def request_reboot():
     return 200, "Rebooting. SkyHarbor is back in about two minutes."
 
 
-def _rtl_index(serial):
-    """rtl_eeprom's device number for the one dongle with this serial, or None."""
-    r = subprocess.run(["rtl_test", "-t"], capture_output=True, text=True, timeout=20)
-    hits = [m.group(1) for m in re.finditer(r"^\s*(\d+):.*SN:\s*(\S*)\s*$", r.stdout + r.stderr, re.M)
-            if m.group(2) == serial]
-    return hits[0] if len(hits) == 1 else None
+def rtl_map_child():
+    """Run in its own process: open each RTL-SDR by librtlsdr's number and print which USB
+    device that really was, as {"bus/device": number}. Radios in use can't be opened."""
+    lib = None
+    for name in (ctypes.util.find_library("rtlsdr"), "librtlsdr.so.0", "librtlsdr.so.2"):
+        try:
+            lib = ctypes.CDLL(name) if name else None
+        except OSError:
+            continue
+        if lib:
+            break
+    if not lib:
+        raise SystemExit("librtlsdr isn't installed")
+    lib.rtlsdr_open.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_uint32]
+    lib.rtlsdr_close.argtypes = [ctypes.c_void_p]
+    lib.rtlsdr_get_device_count.restype = ctypes.c_uint32
+    found = {}
+    for i in range(lib.rtlsdr_get_device_count()):
+        h = ctypes.c_void_p()
+        if lib.rtlsdr_open(ctypes.byref(h), i) != 0:
+            continue
+        for fd in os.listdir("/proc/self/fd"):
+            try:
+                m = re.fullmatch(r"/dev/bus/usb/(\d+)/(\d+)", os.readlink("/proc/self/fd/" + fd))
+            except OSError:
+                continue
+            if m:
+                found["%d/%d" % (int(m.group(1)), int(m.group(2)))] = i
+        lib.rtlsdr_close(h)
+    print(json.dumps(found))
+
+
+_rtl = {"nodes": None, "map": {}}
+
+
+def _rtl_index(node):
+    """rtl_eeprom's device number for the dongle at this USB bus/device, or None. Its serial
+    isn't used, so dongles that share one can still be told apart."""
+    nodes = [u["node"] for u in usb_list()]
+    if _rtl["nodes"] != nodes or node not in _rtl["map"]:
+        r = subprocess.run([sys.executable, os.path.abspath(__file__), "--rtl-map"],
+                           capture_output=True, text=True, timeout=60)
+        try:
+            _rtl.update(nodes=nodes, map=json.loads(r.stdout.strip().splitlines()[-1]))
+        except (ValueError, IndexError):
+            _rtl.update(nodes=None, map={})
+        if [u["node"] for u in usb_list()] != nodes:      # something was plugged or unplugged meanwhile
+            _rtl.update(nodes=None, map={})
+    return _rtl["map"].get(node)
+
+
+def write_serial(port, old, new):
+    """As root: write a serial to the dongle on a USB port. Returns (ok, message)."""
+    usb = usb_list()
+    dev = next((u for u in usb if u["usb_port"] == port), None)
+    if not dev or dev["eff"] != old:
+        return False, "The dongle on USB port %s changed or was unplugged; nothing was written." % port
+    if any(u["eff"] == new for u in usb):
+        return False, "Another dongle already has serial %s; nothing was written." % new
+    if dev["in_use"]:
+        return False, "The dongle on USB port %s is in use by another program; nothing was written." % port
+    idx = _rtl_index(dev["node"])
+    if idx is None:
+        return False, "Couldn't open the dongle on USB port %s; nothing was written." % port
+    r = subprocess.run(["rtl_eeprom", "-d", str(idx), "-s", new], input="y\n", capture_output=True, text=True, timeout=60)
+    out = r.stdout + r.stderr
+    if r.returncode != 0 or "successfully written" not in out:
+        return False, "Couldn't write to the dongle on USB port %s: %s" % (
+            port, (out.strip().splitlines() or ["no output"])[-1])
+    # Read it back from the dongle's memory.
+    r = subprocess.run(["rtl_eeprom", "-d", str(idx)], input="", capture_output=True, text=True, timeout=60)
+    m = re.search(r"^Serial number:[ \t]*(\S*)", r.stdout + r.stderr, re.M)
+    if not m or m.group(1) != new:
+        return False, "The dongle on USB port %s didn't keep its new serial. Unplug it, plug it back in and try again." % port
+    pend = {u["usb_port"]: {"node": u["node"], "serial": u["pending"]} for u in usb if u["pending"]}
+    pend[port] = {"node": dev["node"], "serial": new}
+    os.makedirs(os.path.dirname(PENDING_FILE), mode=0o755, exist_ok=True)
+    with open(PENDING_FILE + ".tmp", "w") as f:
+        json.dump(pend, f)
+    os.chmod(PENDING_FILE + ".tmp", 0o644)
+    os.replace(PENDING_FILE + ".tmp", PENDING_FILE)
+    return True, "Serial %s written to the dongle on USB port %s." % (new, port)
+
+
+def number_radios():
+    """As root: give every dongle that shares a serial its own number. If the shared serial
+    belongs to a job, the dongle that job's program is using keeps it."""
+    usb = usb_list()
+    job_serials = {j["entry"]["serial"] for j in JOBS} | {job_serial(j) for j in JOBS}
+    counts = collections.Counter(u["eff"] for u in usb)
+    taken, kept, done, failed = {u["eff"] for u in usb}, set(), [], []
+    todo = []
+    for u in usb:
+        if counts[u["eff"]] < 2:
+            continue
+        if u["in_use"] and u["eff"] in job_serials and u["eff"] not in kept:
+            kept.add(u["eff"])
+            continue
+        todo.append(u)
+    for u in todo:
+        # Letters matter: programs can take a plain 00000002 to mean "the second radio".
+        new = next(s for s in ("SKY%05d" % n for n in range(1, 100000)) if s not in taken)
+        ok, message = write_serial(u["usb_port"], u["eff"], new)
+        print("number:", message)
+        if ok:
+            taken.add(new)
+            done.append({"port": u["usb_port"], "serial": new})
+        else:
+            failed.append(message)
+    text = []
+    if done:
+        text.append("%d dongle%s now %s own number: %s." % (len(done), "" if len(done) == 1 else "s",
+                    "has its" if len(done) == 1 else "have their", ", ".join(d["serial"] for d in done)))
+    text += failed
+    return {"time": time.time(), "kind": "number", "ok": not failed, "changed": bool(done), "numbered": done,
+            "message": " ".join(text) or "Every dongle already has its own serial."}
 
 
 def label_dongle(job_id, port, old_serial):
     """Root helper: write a job's serial to the dongle on a USB port."""
     old = "" if old_serial == "none" else old_serial
     job = next(j for j in JOBS if j["id"] == job_id)
-    new = job_serial(job)
-    res = {"time": time.time(), "job": job_id, "title": job["title"], "port": port, "serial": new, "ok": False}
-    usb = usb_list()
-    dev = next((u for u in usb if u["usb_port"] == port), None)
-    if not dev or dev["serial"] != old:
-        res["message"] = "The dongle on USB port %s changed or was unplugged; nothing was written." % port
-    elif any(u["serial"] == new for u in usb):
-        res["message"] = "Another dongle already has serial %s; nothing was written." % new
-    else:
-        idx = _rtl_index(old)
-        if idx is None:
-            res["message"] = "Couldn't single out that dongle (is its serial shared?); nothing was written."
-        else:
-            svc = job["entry"]["service"]
-            subprocess.run(["systemctl", "stop", svc], capture_output=True, timeout=60)
-            r = subprocess.run(["rtl_eeprom", "-d", idx, "-s", new], input="y\n", capture_output=True,
-                               text=True, timeout=60)
-            out = r.stdout + r.stderr
-            if r.returncode == 0 and "success" in out.lower():
-                res.update(ok=True, message="Labelled as %s (serial %s)." % (job["title"], new))
-            else:
-                res["message"] = "rtl_eeprom couldn't write the label: " + (out.strip().splitlines() or ["no output"])[-1]
-            subprocess.run(["systemctl", "start", svc], capture_output=True, timeout=60)
+    new, svc = job_serial(job), job["entry"]["service"]
+    res = {"kind": "label", "job": job_id, "title": job["title"], "port": port, "serial": new, "ok": False}
+    subprocess.run(["systemctl", "stop", svc], capture_output=True, timeout=60)
+    try:
+        res["ok"], res["message"] = write_serial(port, old, new)
+        if res["ok"]:
+            res["message"] = "Labelled as %s (serial %s)." % (job["title"], new)
+    except (OSError, subprocess.SubprocessError) as e:
+        res["message"] = "Couldn't write the label (%s)." % e.__class__.__name__
+    finally:
+        subprocess.run(["systemctl", "start", svc], capture_output=True, timeout=60)
     print("label:", res["message"])
     added = False
     if res["ok"]:                                   # give the job a status card if it hasn't got one
@@ -1195,6 +1351,11 @@ def label_dongle(job_id, port, old_serial):
     if added:
         subprocess.run(["systemctl", "restart", "sdr-status"], timeout=60)
         time.sleep(4)
+    write_radio_result(res)
+
+
+def write_radio_result(res):
+    res["time"] = time.time()
     # /run/sdr-status belongs to the page's unprivileged user, so never follow a link there.
     try:
         dfd = os.open("/run/sdr-status", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -1210,6 +1371,113 @@ def label_dongle(job_id, port, old_serial):
             os.close(dfd)
     except OSError:
         pass
+
+
+def need_root(option):
+    if os.geteuid() != 0:
+        raise SystemExit("Run it as root:  sudo python3 /opt/sdr-status/sdr_status.py " + option)
+
+
+def _identify(what, usb):
+    """Ask which of these dongles is the one for a job. Returns its USB port, or None to ask again."""
+    a = input("  UNPLUG just your %s dongle (leave the rest), then press Enter.\n"
+              "  Or type its number from the list: " % what).strip()
+    if a:
+        if a.isdigit() and 1 <= int(a) <= len(usb):
+            return usb[int(a) - 1]["usb_port"]
+        print("  That isn't a number on the list.")
+        return None
+    time.sleep(2)
+    left = {u["node"] for u in usb_list()}
+    gone = [u for u in usb if u["node"] not in left]
+    if len(gone) != 1:
+        print("  Expected exactly one dongle to be unplugged, but %d were. Plug everything back in." % len(gone))
+        input("  Press Enter when they're all back in. ")
+        time.sleep(3)
+        return None
+    print("  Got it: that was the one on USB port %s." % gone[0]["usb_port"])
+    while True:
+        input("  Plug it back in, then press Enter. ")
+        time.sleep(3)
+        back = [u for u in usb_list() if u["node"] not in left]
+        if len(back) == 1:
+            return back[0]["usb_port"]
+        print("  Expected one dongle to come back, but found %d." % len(back))
+
+
+def assign_radios(job_ids):
+    """Installer step, as root: with every dongle plugged in at once, give each its own serial,
+    then ask which one does each job. Returns 0 when every job has its dongle."""
+    jobs = [j for j in JOBS if j["id"] in job_ids]
+    all_jobs = {j["entry"]["serial"] for j in JOBS}
+
+    def missing():
+        have = {u["eff"] for u in usb_list()}
+        return [j for j in jobs if j["entry"]["serial"] not in have]
+
+    def shared():
+        return max(collections.Counter(u["eff"] for u in usb_list()).values(), default=0) > 1
+
+    if not missing() and not shared():
+        print("  Dongles already labelled - skipping.")
+        return 0
+    print("  Plug in ALL your SDR dongles now. A powered USB hub is fine, and it doesn't\n"
+          "  matter if they all came with the same serial number.")
+    while True:
+        input("  Press Enter when they're all plugged in. ")
+        time.sleep(3)
+        free = [u for u in usb_list() if u["eff"] not in all_jobs or shared()]
+        if len(free) >= len(missing()):
+            break
+        print("  Found %d unlabelled dongle(s), but %d needed (%s). Check the USB cables and the hub's power."
+              % (len(free), len(missing()), ", ".join(JOB_SHORT[j["id"]] for j in missing())))
+    if shared():
+        print("  Some dongles share a serial number. Giving each its own...")
+        res = number_radios()
+        if not res["ok"]:
+            print("  " + res["message"])
+            return 1
+    while missing():
+        job = missing()[0]
+        what = JOB_SHORT[job["id"]]
+        usb = [u for u in usb_list() if u["eff"] not in all_jobs]
+        if not usb:
+            print("  There's no unlabelled dongle left for %s." % what)
+            return 1
+        print("\n  Unlabelled dongles:")
+        for n, u in enumerate(usb, 1):
+            print("    %d. %-9s  USB port %-8s %s" % (n, u["eff"] or "(none)", u["usb_port"], u["product"]))
+        port = usb[0]["usb_port"] if len(usb) == 1 else _identify(what, usb)
+        dev = next((u for u in usb_list() if u["usb_port"] == port), None)
+        if not dev:
+            continue
+        ok, message = write_serial(port, dev["eff"], job["entry"]["serial"])
+        print("  %s: %s" % (what, message))
+        if not ok and input("  Press Enter to try again, or type stop: ").strip().lower() == "stop":
+            return 1
+    print("\n  The new numbers take effect once the dongles have lost power.")
+    while any(u["pending"] for u in usb_list()):
+        a = input("  Unplug ALL the dongles for 5 seconds, then plug them back in (any ports). With a\n"
+                  "  powered hub, unplug the hub from the Pi AND from its own power instead.\n"
+                  "  Press Enter when they're back in, or type skip to do it later: ").strip().lower()
+        if a == "skip":
+            return 0
+        time.sleep(4)
+        if any(u["pending"] for u in usb_list()):
+            print("  Some dongles haven't lost power yet.")
+        elif missing():
+            print("  Not found: %s. Check that dongle's USB connection."
+                  % ", ".join(JOB_SHORT[j["id"]] for j in missing()))
+            if input("  Press Enter to look again, or type stop: ").strip().lower() == "stop":
+                return 1
+            time.sleep(2)
+            if missing():
+                return 1
+    print()
+    names = {j["entry"]["serial"]: JOB_SHORT[j["id"]] for j in JOBS}
+    for u in usb_list():
+        print("  %-9s %s" % (u["eff"] or "(none)", names.get(u["eff"], "spare: give it a job later on the Radio setup page")))
+    return 0
 
 
 # ---------------------------------------------------------------- home --------
@@ -1788,6 +2056,8 @@ border:1px solid #3a4654;background:#283038;color:var(--txt);cursor:pointer}
 .steps{display:flex;gap:12px;flex-wrap:wrap}
 .step{flex:1 1 220px;background:var(--card);border-radius:10px;padding:14px 16px;font-size:14px;line-height:1.45}
 .step b{display:block;font-size:13px;color:var(--teal);margin-bottom:4px}
+#top{display:flex;flex-direction:column;gap:10px}
+#top:empty{display:none}
 .tip{margin:0;font-size:13px;color:var(--dim)}
 .tip code{color:var(--txt)}
 .chk{display:flex;align-items:center;gap:10px}
@@ -1806,11 +2076,11 @@ __BAR__
 <div id="top"></div>
 <div class="tbl" id="tbl"></div>
 <div class="steps">
-<div class="step"><b>STEP 1</b>Plug the new dongle in, on the antenna for its job.</div>
+<div class="step"><b>STEP 1</b>Plug the new dongle in, on the antenna for its job. Several at once is fine.</div>
 <div class="step"><b>STEP 2</b>Choose its job. SkyHarbor pauses that program and writes the serial number.</div>
-<div class="step"><b>STEP 3</b>Unplug it and plug it back in (or reboot). Its card turns green.</div>
+<div class="step"><b>STEP 3</b>Unplug it for 5 seconds and plug it back in. Its card turns green.</div>
 </div>
-<p class="tip">Not sure which stick is which? Unplug one and its row turns red within a few seconds. SkyHarbor only ever writes its own serial numbers to a dongle that isn't labelled yet, and asks before it does.</p>
+<p class="tip">Not sure which stick is which? Unplug one and its row disappears or turns red within a few seconds. SkyHarbor only writes to a dongle that has no job or shares a serial, and asks before it does.</p>
 <p class="tip" id="help" hidden>Radio setup needs the one-time setup on the Pi. In a terminal run
 <code>sudo python3 /opt/sdr-status/sdr_status.py --setup</code> then <code>sudo systemctl restart sdr-status</code>.</p>
 </main>
@@ -1818,10 +2088,10 @@ __BAR__
 <div class="row"><button type="button" class="btn" id="dlgno">Cancel</button><button type="button" class="btn pri" id="dlgyes"></button></div></dialog>
 __BAR_JS__
 <script>
+const WRITING = 'Writing to the dongle. Don\'t unplug anything yet...';
 let D = null, msg = '', rebooting = false, wentDown = false, onYes = null, asked = 0;
 function esc(s){return String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
 const CK = '<svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5" fill="none" stroke="#2fb35a" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg>';
-const WT = '<svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8" fill="none" stroke="#e0a020" stroke-width="3"/></svg>';
 const nice = l => ({'RECEIVING':'Receiving','PLUGGED IN - no signal':'Plugged in, quiet'}[l] || (l.startsWith('PLUGGED IN - service') ? 'Program not running' : l.charAt(0) + l.slice(1).toLowerCase()));
 function render(){
  const d = D; if(!d) return;
@@ -1830,38 +2100,39 @@ function render(){
  let top = '';
  const r = d.result;
  if (r && r.ok) {
-  const j = job(r.job), back = j && j.usb_port;
+  const done = !d.waiting;
   top += `<div class="box green"><div style="font-size:19px;font-weight:700">${esc(r.message)}</div>
-   <div class="chk">${CK}<span>Serial ${esc(r.serial)} written to the dongle on USB port ${esc(r.port)}</span></div>
-   <div class="chk">${back ? CK : WT}<span>${back ? 'Replugged: it is in use now' : '<b>Waiting for you to unplug it and plug it back in</b>'}</span></div>
-   ${back ? '' : `<div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap"><span class="sub">The new serial only takes effect after a replug. Can't reach it?</span><button type="button" class="btn" data-reboot="1"${d.can_label?'':' disabled'}>Reboot the Pi instead</button></div>`}</div>`;
+   ${done ? `<div class="chk">${CK}<span>Replugged: the new serial is in use</span></div>` : ''}</div>`;
  } else if (r) {
-  top += `<div class="box red"><span class="dot red"></span><span><b>Nothing was changed.</b> ${esc(r.message)}</span></div>`;
+  top += `<div class="box red"><span class="dot red"></span><span><b>${r.changed ? 'Not every dongle could be changed.' : 'Nothing was changed.'}</b> ${esc(r.message)}</span></div>`;
  }
+ if (d.waiting) top += `<div class="box amber"><span class="dot amber"></span><div><b>${d.waiting === 1 ? '1 dongle has' : d.waiting + ' dongles have'} a new serial waiting.</b> Choose the rest of your jobs first if you like; one replug covers them all. Then unplug ${d.waiting === 1 ? 'it' : 'them'} for 5 seconds and plug back in. On a powered hub, unplug the hub from the Pi and from its own power.
+   <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-top:8px"><span class="sub">Can't reach it? A reboot can work for dongles plugged straight into the Pi, but not for ones on a powered hub, which stay powered.</span><button type="button" class="btn" data-reboot="1"${d.can_label?'':' disabled'}>Reboot the Pi instead</button></div></div></div>`;
  if (msg) top += `<div class="box amber"><span class="dot amber"></span><span>${esc(msg)}</span></div>`;
- if (d.dupes.length) top += `<div class="box red"><span class="dot red"></span><span><b>Two dongles share serial ${esc(d.dupes.join(', '))}.</b> SkyHarbor can't tell them apart. Unplug one, label the other, then plug the first back in.</span></div>`;
- const pending = n => r && r.ok && r.port === n.usb_port && job(r.job) && !job(r.job).usb_port;
- const fresh = d.new.filter(n => !pending(n));
- fresh.forEach(n => {
+ d.dupes.forEach(x => { top += `<div class="box red"><span class="dot red"></span><div><b>${x.count} dongles share serial ${esc(x.serial)}.</b> New ones often come that way. Give each its own number so they can be told apart.
+   <div style="margin-top:8px"><button type="button" class="btn pri" data-number="1"${d.busy || !d.can_label ? ' disabled' : ''}>Give each its own number</button></div></div></div>`; });
+ const fresh = d.new;
+ if (fresh.length > 1) top += `<div class="box amber"><span class="dot amber"></span><span><b>${fresh.length} dongles without a job.</b> Choose a job for each below.</span></div>`;
+ else fresh.forEach(n => {
   const s = d.suggest && job(d.suggest);
   top += `<div class="box amber"><span class="dot amber"></span><span><b>New dongle found on USB port ${esc(n.usb_port)}.</b>${s ? ` ${esc(s.title)} has no radio plugged in, so this is probably its replacement.` : ' Choose its job below.'}</span></div>`;
  });
  document.getElementById('top').innerHTML = top;
- const busy = d.busy || !d.can_label || d.dupes.length > 0;
- const rowNew = n => `<div class="r new"><span class="dot amber"></span><div><div class="job">New dongle</div><div class="sub">Not labelled yet</div></div>
+ const busy = d.busy || !d.can_label;
+ const rowNew = n => `<div class="r new"><span class="dot amber"></span><div><div class="job">New dongle</div><div class="sub">${n.pending ? 'Numbered, replug to finish' : 'No job yet'}</div></div>
   <span class="mono">${esc(n.serial || '(none)')}</span><span class="mono">${esc(n.usb_port)}</span><span class="sub">${esc(n.product)}</span>
   <span class="st amber">Not in use</span><div class="acts"><span class="sub">Make it:</span>${d.jobs.map(j =>
-   `<button type="button" class="btn${d.suggest === j.id ? ' pri' : ''}" data-port="${esc(n.usb_port)}" data-job="${esc(j.id)}"${busy || j.usb_port ? ' disabled' : ''}${j.usb_port ? ` title="${esc(j.title)} already has a radio plugged in"` : ''}>${esc(j.short)}</button>`).join('')}</div></div>`;
+   `<button type="button" class="btn${d.suggest === j.id ? ' pri' : ''}" data-port="${esc(n.usb_port)}" data-job="${esc(j.id)}"${busy || j.usb_port || j.waiting_port ? ' disabled' : ''}${j.usb_port || j.waiting_port ? ` title="${esc(j.title)} already has a radio plugged in"` : ''}>${esc(j.short)}</button>`).join('')}</div></div>`;
  const rowJob = j => {
-  const waiting = r && r.ok && r.job === j.id && !j.usb_port;
+  const waiting = !!j.waiting_port;
   const st = j.usb_port ? j.state : waiting ? 'amber' : 'red';
   const txt = j.usb_port ? nice(j.label) : waiting ? 'Replug to start' : 'Not plugged in';
   return `<div class="r"><span class="dot ${st}"></span><div><div class="job">${esc(j.title)}</div><div class="sub">${esc(j.service)}</div></div>
-   <span class="mono">${esc(j.serial)}</span><span class="mono">${esc(j.usb_port || (waiting ? r.port : '–'))}</span><span class="sub">${esc(j.product || '–')}</span>
+   <span class="mono">${esc(j.serial)}</span><span class="mono">${esc(j.usb_port || j.waiting_port || '–')}</span><span class="sub">${esc(j.product || '–')}</span>
    <span class="st ${st}">${esc(txt)}</span><span></span></div>`;
  };
  document.getElementById('tbl').innerHTML = `<div class="r head"><span></span><span>Job</span><span>Serial</span><span>USB port</span><span>Dongle</span><span>State</span><span></span></div>`
-  + fresh.map(rowNew).join('') + d.jobs.filter(j => j.configured || j.usb_port || (r && r.ok && r.job === j.id)).map(rowJob).join('');
+  + fresh.map(rowNew).join('') + d.jobs.filter(j => j.configured || j.usb_port || j.waiting_port).map(rowJob).join('');
 }
 function ask(title, body, yes, fn){
  document.getElementById('dlgt').textContent = title;
@@ -1884,7 +2155,15 @@ document.addEventListener('click', e => {
     <div style="margin-top:10px">SkyHarbor will:<br>1. Pause <b>${esc(j.service)}</b> for a moment<br>2. Write serial <span class="mono">${esc(j.serial)}</span> to this dongle<br>3. Start ${esc(j.service)} again, ready for when you replug it</div>
     <div class="note">Only this dongle changes. Your other radios keep running, and so do your feeds.</div>`,
    'Label it ' + j.short,
-   async () => { asked = Date.now() / 1000; msg = 'Writing the label...'; render(); const [ok, m] = await post({action:'label', job:j.id, port:n.usb_port}); msg = ok ? 'Writing the label...' : m; tick(); });
+   async () => { asked = Date.now() / 1000; msg = WRITING; render(); const [ok, m] = await post({action:'label', job:j.id, port:n.usb_port}); msg = ok ? WRITING : m; tick(); });
+  return;
+ }
+ if (e.target.closest('button[data-number]')) {
+  ask('Give each dongle its own number?',
+   `SkyHarbor writes a number (<span class="mono">SKY00001</span>, <span class="mono">SKY00002</span> and so on) to each dongle that shares a serial. A radio that's already doing its job keeps its serial and keeps running.
+    <div class="note">It takes a few seconds per dongle. Don't unplug anything until it says it's done.</div>`,
+   'Number them',
+   async () => { asked = Date.now() / 1000; msg = WRITING; render(); const [ok, m] = await post({action:'number'}); msg = ok ? WRITING : m; tick(); });
   return;
  }
  if (e.target.closest('button[data-reboot]')) {
@@ -1896,7 +2175,7 @@ async function tick(){
  try{ const r = await fetch('/radios.json', {cache:'no-store'}); D = await r.json();
   if (rebooting && wentDown) { location.reload(); return; }
   if (rebooting) msg = 'Rebooting... this page reloads when SkyHarbor is back.';
-  else if (msg === 'Writing the label...' && ((D.result && D.result.time >= asked - 2) || !D.busy)) msg = '';
+  else if (msg === WRITING && ((D.result && D.result.time >= asked - 2) || !D.busy)) msg = '';
   render(); }
  catch(e){ if (rebooting) { wentDown = true; msg = 'Rebooting... this page reloads when SkyHarbor is back.'; render(); } }
 }
@@ -2037,6 +2316,8 @@ class Handler(BaseHTTPRequestHandler):
             elif route == "/radio":
                 if req.get("action") == "label":
                     code, msg = request_label(str(req.get("job")), str(req.get("port")))
+                elif req.get("action") == "number":
+                    code, msg = request_number()
                 elif req.get("action") == "reboot":
                     code, msg = request_reboot()
                 else:
@@ -2091,7 +2372,19 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    import sys
+    if "--rtl-map" in sys.argv:
+        rtl_map_child()
+        sys.exit(0)
+    if "--number-radios" in sys.argv:
+        need_root("--number-radios")
+        print(number_radios()["message"])
+        sys.exit(0)
+    if "--assign-radios" in sys.argv:
+        need_root("--assign-radios")
+        try:
+            sys.exit(assign_radios(sys.argv[sys.argv.index("--assign-radios") + 1:]))
+        except (EOFError, KeyboardInterrupt):
+            sys.exit("\nStopped.")
     if "--setup" in sys.argv:
         setup()
         sys.exit(0)

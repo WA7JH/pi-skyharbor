@@ -17,7 +17,7 @@
 # =============================================================================
 set -u
 
-SKYHARBOR_VERSION=2.1.0
+SKYHARBOR_VERSION=2.2.0
 
 LOG=/var/log/pi-sdr-feeder.log
 STATE=/etc/pi-sdr-feeder.conf
@@ -176,49 +176,31 @@ run env DEBIAN_FRONTEND=noninteractive apt-get -y install rtl-sdr curl wget pyth
 ok "System up to date."
 
 # ---- 3. label the dongles ------------------------------------------------------
-dongle_serials() { rtl_test -t 2>&1 | sed -n 's/^ *\([0-9]*\): .*SN: *\([0-9A-Za-z]*\).*/\1 \2/p'; }
-count_dongles()  { dongle_serials | wc -l; }
-has_serial()     { dongle_serials | awk '{print $2}' | grep -qx "$1"; }
+# The status page program does the labelling, so it's downloaded here. It tells dongles apart
+# by USB port, so they can all be plugged in at once even if they share a serial.
+SDR_STATUS=/opt/sdr-status/sdr_status.py
 
 say "Step 3 of 7: labelling your SDR dongles"
+mkdir -p /opt/sdr-status
+curl -fsSL -o "$SDR_STATUS" \
+  https://raw.githubusercontent.com/WA7JH/pi-skyharbor-feeder/main/sdr_status.py \
+  || die "Could not download the status page."
+# Linux's TV-tuner driver grabs RTL-SDRs that are plugged in; keep it away from them.
+printf 'blacklist %s\n' dvb_usb_rtl28xxu rtl2832 rtl2830 rtl2832_sdr > /etc/modprobe.d/skyharbor-rtl-blacklist.conf
+for m in rtl2832_sdr dvb_usb_rtl28xxu rtl2832 rtl2830; do modprobe -r "$m" >/dev/null 2>&1; done
+# Before stopping anything: a radio that's already doing its job keeps its serial.
+python3 "$SDR_STATUS" --number-radios >> "$LOG" 2>&1
 for s in dump1090-fa ais-catcher fr24feed; do systemctl stop "$s" >/dev/null 2>&1; done
-need_adsb=$([ "$DO_ADSB" = y ] && ! has_serial "$ADSB_SERIAL" && echo y || echo n)
-need_ais=$([ "$DO_AIS" = y ] && ! has_serial "$AIS_SERIAL" && echo y || echo n)
-if [ "$need_adsb" = n ] && [ "$need_ais" = n ]; then
-  ok "Dongles already labelled - skipping."
-else
-  cat <<EOF
+cat <<EOF
   Each dongle gets a permanent serial number so the software always picks
   the right one, no matter which USB port it is in:
      ADS-B (1090 MHz) = $ADSB_SERIAL      AIS (162 MHz) = $AIS_SERIAL
 EOF
-  if [ "$need_adsb" = y ]; then
-    pause "UNPLUG every SDR dongle from the Pi."
-    pause "Now plug in ONLY your ADS-B (1090 MHz) dongle."
-    sleep 3
-    [ "$(count_dongles)" -eq 1 ] || die "Expected exactly 1 dongle, found $(count_dongles). Run the installer again."
-    echo y | rtl_eeprom -d 0 -s "$ADSB_SERIAL" >> "$LOG" 2>&1 || die "Could not write the serial number."
-    pause "Unplug the ADS-B dongle, wait 5 seconds, and plug it back in."
-    sleep 3
-    has_serial "$ADSB_SERIAL" || die "The ADS-B dongle did not take the new serial. Run the installer again."
-    ok "ADS-B dongle labelled $ADSB_SERIAL."
-  fi
-  if [ "$need_ais" = y ]; then
-    if [ "$DO_ADSB" = y ]; then
-      pause "Leave the ADS-B dongle plugged in, and now ALSO plug in your AIS (162 MHz) dongle."
-    else
-      pause "UNPLUG every SDR, then plug in ONLY your AIS (162 MHz) dongle."
-    fi
-    sleep 3
-    idx=$(dongle_serials | awk -v a="$ADSB_SERIAL" '$2!=a {print $1; exit}')
-    [ -n "$idx" ] || die "Could not find the AIS dongle. Run the installer again."
-    echo y | rtl_eeprom -d "$idx" -s "$AIS_SERIAL" >> "$LOG" 2>&1 || die "Could not write the serial number."
-    ok "AIS dongle labelled $AIS_SERIAL."
-  fi
-  pause "Unplug ALL dongles, wait 5 seconds, and plug them back in (any ports)."
-  sleep 3
-  dongle_serials | while read -r i s; do ok "Found dongle $i with serial $s"; done
-fi
+JOBS=()
+[ "$DO_ADSB" = y ] && JOBS+=(1090)
+[ "$DO_AIS" = y ] && JOBS+=(ais)
+python3 "$SDR_STATUS" --assign-radios "${JOBS[@]}" < /dev/tty || die "The dongles aren't all labelled. Run the installer again."
+ok "Dongles labelled."
 
 # ---- 4. aircraft: dump1090-fa + feeders ----------------------------------------
 if [ "$DO_ADSB" = y ]; then
@@ -345,10 +327,6 @@ fi
 
 # ---- 6. status page -------------------------------------------------------------
 say "Step 6 of 7: SDR status page"
-mkdir -p /opt/sdr-status
-curl -fsSL -o /opt/sdr-status/sdr_status.py \
-  https://raw.githubusercontent.com/WA7JH/pi-skyharbor-feeder/main/sdr_status.py \
-  || die "Could not download the status page."
 python3 - "$DO_ADSB" "$DO_AIS" "$ADSB_SERIAL" "$AIS_SERIAL" <<'PY'
 import json, sys
 adsb, ais, a_ser, s_ser = sys.argv[1:5]
