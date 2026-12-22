@@ -2,6 +2,20 @@
 
 All notable changes to Pi SkyHarbor Feeder (formerly pi-sdr-feeder). Newest first.
 
+## 1.10.0 — 2026-12-21
+
+- **Watchdog.** Once a minute SkyHarbor checks that every radio is still on USB and its decoder is running.
+  - **A radio drops off USB** (missing for 2 checks in a row): it turns the Pi's USB power off for 20 seconds, back on, and restarts every decoder. It waits at least 10 minutes between tries and stops after 3, then tells you the radio needs a hands-on check. It starts again once every radio is back.
+  - **A decoder stops** while its radio is plugged in: it restarts that decoder (at most every 5 minutes).
+  - **The 1090 radio goes silent** for 15 minutes while plugged in: it restarts dump1090-fa (at most every 30 minutes).
+  - **Every event is logged** with the time, the Pi's power flag (`vcgencmd get_throttled`) and its temperature, in `/var/log/skyharbor-watchdog.log` and in a new **Watchdog** section on the Status page. That shows whether drops line up with power dips, heat or cold nights.
+  - **Phone alerts** through ntfy (free) when a radio drops, comes back, or needs a hands-on check. Put your topic in `/etc/skyharbor-watchdog.conf`; the installer asks for it.
+  - Settings are in `/etc/skyharbor-watchdog.conf` (`ENABLED=0` turns it off). Setup never overwrites that file.
+- **System log kept across reboots** (journald `Storage=persistent`, up to 200 MB), so what happened before a reboot can still be read with `journalctl -b -1`.
+- **Hardware watchdog:** the Pi reboots itself if it locks up completely (`RuntimeWatchdogSec=15s`; takes effect after the next reboot).
+- **uhubctl** is installed so the Pi can switch its USB power. On a Pi 4 all four ports are switched together, and a reboot alone doesn't cut USB power, which is why a stuck radio can stay stuck through a reboot.
+- Updating from 1.9.x: press **Update now** on the Status page. The update runs the setup that turns the watchdog on.
+
 ## 1.9.2 — 2026-12-17
 
 - **Aircraft and ships grouped.** On the Status page, "Pages on this Pi", "Your networks" and "Data for other apps" are each split into **Aircraft** and **Ships**, and so is the bar's **Pages ▾** menu.
