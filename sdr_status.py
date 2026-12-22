@@ -35,7 +35,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = 8095
-VERSION = "2.4.2"
+VERSION = "2.4.3"
 
 # One entry per dongle, matched by the serial number written to its EEPROM.
 # The installer writes /opt/sdr-status/dongles.json; these are the defaults.
@@ -261,7 +261,7 @@ WantedBy=multi-user.target
 # to a drone or to any network. Remote ID isn't verified: it's what the drone says about itself.
 DRONE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "remoteid.py")
 DRONE_FW = os.path.join(os.path.dirname(os.path.abspath(__file__)), "remoteid-esp32s3.bin")
-DRONE_FILE_SHA = "daddcd4be870778a5f0ec270bd03b7b3073a81607d5a72aee8e9e21e394db4b0"
+DRONE_FILE_SHA = "7004bfbab782b4ba54df9618df7cb924fa9fc27c397b0b28e9cc2d6199accf2f"
 DRONE_FW_URL = "https://github.com/WA7JH/pi-skyharbor-feeder/releases/download/remoteid-fw-1.0.0-2/remoteid-esp32s3.bin"
 DRONE_FW_SHA = "eb76369c4208ace7691bcf18a48a9b906dd82802276d945ad7ff94129de98d08"
 DRONE_GROUP_CONF = "/etc/systemd/system/sdr-status.service.d/drones.conf"

@@ -2,6 +2,11 @@
 
 All notable changes to Pi SkyHarbor Feeder (formerly pi-sdr-feeder). Newest first.
 
+## 2.4.3 — 2026-12-22
+
+- **Tidied the comments in the two drone files,** `remoteid.py` and the receiver's `main.c`. Nothing works differently.
+- The drone receiver's program is the same, so boards don't need to be set up again.
+
 ## 2.4.2 — 2026-12-22
 
 - **Raspberry Pi 2 and 3 (and the original Model B): the watchdog no longer risks the wired network.** If `uhubctl` wasn't installed, it reset the USB hub that also carries wired Ethernet. Now it leaves that hub alone and says so once in the event list (and by phone alert, if you use them). Its tries begin when `uhubctl` is installed, which setup normally does for you.

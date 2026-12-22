@@ -1,7 +1,7 @@
 """Drones heard over FAA Remote ID (ASTM F3411 / Open Drone ID broadcasts), receive only.
 
-SHARED FILE: Pi SkyHarbor Pro and Pi SkyHarbor Feeder use this same file, unchanged, so they decode drones the same
-way. It uses only Python's standard library and imports nothing from either project. Change it in one, copy it to the other.
+SHARED FILE: other projects use this same file, unchanged, so they decode drones the same
+way. It uses only Python's standard library and imports nothing from any project. Change it in one, copy it to the others.
 
 Two kinds of receiver, either or both:
   esp32  an ESP32-S3 on USB running firmware/remoteid-esp32s3. It hears Wi-Fi and Bluetooth (4 legacy and 5 long
