@@ -113,6 +113,8 @@ Tap **Status** in the bar, or open `http://PI:8095/status`. Bookmark it on your 
 - **Amber (no signal):** plugged in but hearing nothing. Check the antenna and cable.
 - **Red (UNPLUGGED):** that dongle isn't connected. Unplug a USB cable and its card turns red within 2 seconds, which shows you which stick is which.
 
+**How far you hear.** The 1090, 978 and AIS cards show the farthest aircraft or ship now, in the last hour and today, with its direction. Compare the numbers before and after you move an antenna, at a similar time of day. Only what your own antenna hears counts, and distances are in nautical miles from your station's location.
+
 **Restart buttons.** Each radio card and each network has a **Restart** button for its program (dump1090-fa, dump978-fa, AIS-catcher, fr24feed, piaware or the ADS-B Exchange feeder). It asks first, and each one can be restarted once every 30 seconds. The page can't do anything else: a small service on the Pi restarts only those programs. Anyone on your home network who can open the page can press them, so don't open port 8095 to the internet. If you installed before version 1.9.0, set the Restart and Update buttons up once with `sudo python3 /opt/sdr-status/sdr_status.py --setup` and then `sudo systemctl restart sdr-status`.
 
 ### Radio setup: replacing or adding a dongle

@@ -17,6 +17,7 @@ import fcntl
 import glob
 import html
 import json
+import math
 import os
 import re
 import shutil
@@ -32,7 +33,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = 8095
-VERSION = "2.2.1"
+VERSION = "2.3.0"
 
 # One entry per dongle, matched by the serial number written to its EEPROM.
 # The installer writes /opt/sdr-status/dongles.json; these are the defaults.
@@ -327,6 +328,8 @@ def status():
             c = aircraft_counts(d["aircraft_json"])
             if c:
                 card["aircraft"], card["with_pos"] = c
+        if d.get("aircraft_json") or d["service"] == "ais-catcher":
+            card["range"] = dict(range_info(s), located=bool(_station["v"]))
         cards.append(card)
     known = {d["serial"] for d in DONGLES}
     others = [{"serial": u["eff"] or "(none)", "usb_port": u["usb_port"], "product": u["product"]}
@@ -491,6 +494,134 @@ def map_data():
             "aprs": map_aprs(), "aprs_on": any(d["service"] == APRS_SERVICE for d in DONGLES),
             "cache": cache_info()}
 
+
+
+# ---------------------------------------------------------------- range -------
+# How far each radio hears: the farthest aircraft or ship now, in the last hour and today
+# (the Pi's local day). Sampled every 10 seconds from what the decoders already publish.
+RANGE_EVERY = 10
+RANGE_MAX_NM = 400            # beyond this a position is taken to be wrong
+_range = {}                   # serial -> {"now", "mins": deque of (minute, best), "day", "today"}
+
+
+def distance_nm(lat1, lon1, lat2, lon2):
+    """Great-circle distance in nautical miles, and the bearing from the first point in degrees."""
+    a1, a2, dl = math.radians(lat1), math.radians(lat2), math.radians(lon2 - lon1)
+    h = math.sin((a2 - a1) / 2) ** 2 + math.cos(a1) * math.cos(a2) * math.sin(dl / 2) ** 2
+    brg = math.atan2(math.sin(dl) * math.cos(a2),
+                     math.cos(a1) * math.sin(a2) - math.sin(a1) * math.cos(a2) * math.cos(dl))
+    return 2 * 3440.065 * math.asin(min(1, math.sqrt(h))), math.degrees(brg) % 360
+
+
+def range_targets(d):
+    """{id: (lat, lon, name)} for what this radio is hearing directly, right now."""
+    out = {}
+    if d.get("aircraft_json"):
+        for a in (_load_json(d["aircraft_json"]) or {}).get("aircraft", []):
+            # Leave out positions this radio didn't hear from the aircraft itself: worked out
+            # by a network (MLAT) or repeated by a ground station (TIS-B, ADS-R).
+            if (a.get("lat") is None or a.get("lon") is None or a.get("seen_pos", 0) > 30
+                    or "lat" in (a.get("mlat") or []) or "lat" in (a.get("tisb") or [])
+                    or str(a.get("type", "")).startswith(("tisb", "adsr", "mlat"))):
+                continue
+            out[a.get("hex", "")] = (a["lat"], a["lon"], (a.get("flight") or "").strip() or a.get("hex", "").upper())
+    elif d.get("service") == "ais-catcher":
+        for v in map_ships():
+            if v["kind"] in ("Base station", "Aid to navigation", "SAR aircraft") or (v["age"] or 0) > 60:
+                continue
+            out[v["mmsi"]] = (v["lat"], v["lon"], v["name"] or str(v["mmsi"]))
+    return out
+
+
+def range_sample(d, st, now=None):
+    now = now or time.time()
+    r = _range.setdefault(d["serial"], {"now": None, "mins": collections.deque(), "day": "", "today": None, "prev": {}})
+    best, seen = None, {}
+    for key, (lat, lon, name) in range_targets(d).items():
+        try:
+            nm, brg = distance_nm(st["lat"], st["lon"], float(lat), float(lon))
+        except (TypeError, ValueError):
+            continue
+        seen[key] = nm
+        # One bad position mustn't set a record: it has to be there in two samples, close together.
+        if nm > RANGE_MAX_NM or abs(r["prev"].get(key, -99) - nm) > 5:
+            continue
+        if best is None or nm > best["nm"]:
+            best = {"nm": round(nm, 1), "brg": round(brg) % 360, "name": name, "t": int(now)}
+    day = time.strftime("%Y-%m-%d", time.localtime(now))
+    minute = int(now // 60)
+    changed = False
+    with lock:
+        r["prev"], r["now"] = seen, best
+        if r["day"] != day:
+            r["day"], r["today"] = day, None
+        while r["mins"] and r["mins"][0][0] <= minute - 60:
+            r["mins"].popleft()
+        if best:
+            if r["mins"] and r["mins"][-1][0] == minute:
+                if best["nm"] > r["mins"][-1][1]["nm"]:
+                    r["mins"][-1] = (minute, best)
+            else:
+                r["mins"].append((minute, best))
+            if not r["today"] or best["nm"] > r["today"]["nm"]:
+                r["today"], changed = best, True
+    return changed
+
+
+def range_file():
+    return os.path.join(STATE_DIR, "range.json")
+
+
+def range_load():
+    """Pick up today's records after a restart or an update."""
+    data = _load_json(range_file())
+    if not isinstance(data, dict):
+        return
+    for s, v in data.items():
+        t = v.get("today") if isinstance(v, dict) else None
+        if isinstance(t, dict) and isinstance(t.get("nm"), (int, float)) and {"brg", "name", "t"} <= set(t):
+            _range[s] = {"now": None, "mins": collections.deque(), "day": str(v.get("day")), "today": t, "prev": {}}
+
+
+def range_save():
+    with lock:
+        data = {s: {"day": r["day"], "today": r["today"]} for s, r in _range.items()}
+    try:
+        with open(range_file() + ".tmp", "w") as f:
+            json.dump(data, f)
+        os.replace(range_file() + ".tmp", range_file())
+    except OSError:
+        pass
+
+
+def range_loop():
+    range_load()
+    changed, saved = False, 0.0
+    while True:
+        try:
+            st = get_station()
+            if st:
+                for d in DONGLES:
+                    if d.get("aircraft_json") or d.get("service") == "ais-catcher":
+                        changed = range_sample(d, st) or changed
+            if changed and time.time() - saved > 300:      # go easy on the SD card
+                range_save()
+                changed, saved = False, time.time()
+        except Exception as e:                             # odd data must never stop the page
+            print("range: %r" % e)
+        time.sleep(RANGE_EVERY)
+
+
+def range_info(serial):
+    """For a radio's card: farthest now, in the last hour and today (None = nothing yet)."""
+    with lock:
+        r = _range.get(serial)
+        if not r:
+            return {"now": None, "hour": None, "today": None}
+        cut = int(time.time() // 60) - 60
+        hour = max((b for m, b in r["mins"] if m > cut), key=lambda b: b["nm"], default=None)
+        today = r["today"] if r["day"] == time.strftime("%Y-%m-%d") else None
+        return {"now": r["now"], "hour": hour, "today": today}
 
 
 # ---------------------------------------------------------------- map cache ---
@@ -2123,6 +2254,7 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:1px;color:var(--dim);m
 .unit{font-size:15px;color:var(--dim);font-weight:400}
 .row{display:flex;justify-content:space-between;padding:6px 0;border-top:1px solid #2c343d;font-size:15px}
 .row span:first-child{color:var(--dim)}
+.row span:last-child{text-align:right}
 .mono{font-family:ui-monospace,Consolas,monospace}
 .acts{display:flex;align-items:center;gap:12px;padding-top:12px;border-top:1px solid #2c343d}
 .rs{background:#283038;color:var(--txt);border:1px solid #3a4654;border-radius:8px;padding:0 16px;min-height:40px;
@@ -2193,6 +2325,8 @@ const host = location.hostname;
 function esc(s){return String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
 function ago(a){if(a===null)return 'never';if(a<60)return a+' s ago';
  if(a<3600)return Math.floor(a/60)+' min ago';return Math.floor(a/3600)+' h ago'}
+const DIRS = ['N','NE','E','SE','S','SW','W','NW'];
+function far(r){ return r ? `<b>${r.nm < 10 ? r.nm.toFixed(1) : Math.round(r.nm)} nm ${DIRS[Math.round(r.brg/45)%8]}</b> · ${esc(r.name)}` : '-' }
 function url(p){return 'http://' + host + (p.port === 80 ? '' : ':' + p.port) + p.path}
 function rsButton(svc){
  if(!svc || !labels[svc]) return '';
@@ -2209,6 +2343,12 @@ function renderStatus(){
   if(d.uplinks_per_min!==undefined) extra+=`<div class="row"><span>Ground stations (last min)</span><span>${d.uplinks_per_min} msgs</span></div><div class="row"><span>Aircraft msgs (last min)</span><span>${d.downlinks_per_min} msgs</span></div>`;
   if(d.aircraft!==undefined) extra+=`<div class="row"><span>Aircraft (with position)</span><span>${d.aircraft} (${d.with_pos})</span></div>`;
   if(d.stations!==undefined) extra+=`<div class="row"><span>Stations heard (last hour)</span><span>${d.stations}</span></div>`;
+  if(d.range){
+   const what = d.service==='ais-catcher' ? 'ship' : 'aircraft';
+   extra += d.range.located ? [['now',`Farthest ${what} now`],['hour','Farthest, last hour'],['today','Farthest today']].map(([k,l]) =>
+     `<div class="row"><span>${l}</span><span>${far(d.range[k])}</span></div>`).join('')
+    : `<div class="row"><span>Farthest ${what}</span><span>needs your station's location</span></div>`;
+  }
   const flash = prev[d.serial]!==undefined && d.per_10s>0 && d.last_age!==null && d.last_age<=2 ? ' pulse':'';
   const btn = rsButton(d.service);
   return `<section class="card ${d.state}" id="r-${esc(d.serial)}">
@@ -2900,6 +3040,7 @@ if __name__ == "__main__":
         pass
     cache_init()
     threading.Thread(target=update_loop, daemon=True).start()
+    threading.Thread(target=range_loop, daemon=True).start()
     for d in DONGLES:
         threading.Thread(target=aprs_listen if d["service"] == APRS_SERVICE else listen, args=(d,), daemon=True).start()
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()

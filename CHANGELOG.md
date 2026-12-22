@@ -2,6 +2,13 @@
 
 All notable changes to Pi SkyHarbor Feeder (formerly pi-sdr-feeder). Newest first.
 
+## 2.3.0 — 2026-12-22
+
+- **How far you hear.** The 1090, 978 and AIS cards on the Status page show the farthest aircraft or ship **now**, in the **last hour** and **today**, in nautical miles with its direction and name. Handy when you change an antenna or a filter.
+- Only what your own antenna hears counts. Aircraft positions worked out by a network (MLAT) or repeated by a ground station (TIS-B, ADS-R) are left out, as are buoys and base stations. A position has to show up twice, close together, so one bad report can't set a record.
+- Today's record is kept through restarts and updates, and starts again at midnight on the Pi's clock.
+- Distances are measured from the station location in dump1090-fa (or AIS-catcher), so check that it's right.
+
 ## 2.2.1 — 2026-12-22
 
 - **The watchdog is back.** Version 2.0.0 was built from an older copy and left out everything 1.10.0 added, so 2.0.0, 2.1.0 and 2.2.0 have no watchdog, no phone alerts and no Watchdog section. This release restores all of it. If you had it set up, your settings and ntfy topic are still in `/etc/skyharbor-watchdog.conf` and are used again.
