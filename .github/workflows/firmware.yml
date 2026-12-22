@@ -10,7 +10,7 @@ on:
 permissions:
   contents: read
 env:
-  TAG: remoteid-fw-1.0.0
+  TAG: remoteid-fw-1.0.0-2
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -22,11 +22,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: . $IDF_PATH/export.sh && idf.py build
-      - run: . $IDF_PATH/export.sh && cd build && esptool.py --chip esp32s3 merge_bin -o remoteid-esp32s3.bin @flash_args && sha256sum remoteid-esp32s3.bin
+      # The combined file goes in its own folder: the program itself is also called remoteid-esp32s3.bin,
+      # and writing over it while it's being read leaves a file with no program in it.
+      - run: . $IDF_PATH/export.sh && cd build && mkdir -p merged && esptool.py --chip esp32s3 merge_bin -o merged/remoteid-esp32s3.bin @flash_args
+      - name: Check that the program is really in the combined file
+        run: |
+          cd build
+          size=$(stat -c %s remoteid-esp32s3.bin)
+          [ "$size" -gt 400000 ]
+          cmp <(tail -c +65537 merged/remoteid-esp32s3.bin | head -c "$size") remoteid-esp32s3.bin
+          sha256sum merged/remoteid-esp32s3.bin
       - uses: actions/upload-artifact@v4
         with:
           name: remoteid-esp32s3
-          path: firmware/remoteid-esp32s3/build/remoteid-esp32s3.bin
+          path: firmware/remoteid-esp32s3/build/merged/remoteid-esp32s3.bin
   publish:
     needs: build
     runs-on: ubuntu-latest
