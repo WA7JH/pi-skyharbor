@@ -35,7 +35,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = 8095
-VERSION = "2.8.0"
+VERSION = "2.9.0"
 
 # One entry per dongle, matched by the serial number written to its EEPROM.
 # The installer writes /opt/sdr-status/dongles.json; these are the defaults.
@@ -1453,8 +1453,9 @@ def wd_alert(c, title, text, urgent=False):
 
 
 # ---------------------------------------------------------------- USB ports ----
-# The USB ports section of the Status page: what's in each of a Pi 4's sockets, with a
-# button to turn one off. The page only leaves a request; the root helper acts on it.
+# The USB ports section of the Status page: a picture of this Pi's sockets with what's in
+# each, and on a Pi 4 a button to turn one off. The page only leaves a request; the root
+# helper acts on it.
 # "Off" disconnects the port in Linux, so the Pi ignores whatever is plugged in. It can't
 # cut one port's power: all four sockets share one power switch. Linux forgets it at a
 # reboot, so PORTS_OFF_FILE remembers it, and skyharbor-ports.service and the watchdog
@@ -1463,30 +1464,71 @@ PORTS_OFF_FILE = os.path.join(WATCHDOG_DIR, "ports-off.json")     # written by r
 PORT_RE = re.compile(r"skyharbor-port\.([1-4])\.(on|off)\Z")
 PORT_RESULT = "port-result.json"
 USB_DEVICES = "/sys/bus/usb/devices"
-PORT_WHERE = {1: "Blue, top", 2: "Blue, bottom", 3: "Black, top", 4: "Black, bottom"}
+# Where each model's sockets are, as you look into them with the board flat. Sockets 1 and 2
+# are the pair next to the network port (top, bottom), 3 and 4 the other pair. Each has the
+# names Linux gives a device plugged straight into it: USB 2 first, then USB 3.
+BY_LAN = {1: "Next to the network port, top", 2: "Next to the network port, bottom",
+          3: "Far from the network port, top", 4: "Far from the network port, bottom"}
+BLUE_BLACK = {1: "Blue, top", 2: "Blue, bottom", 3: "Black, top", 4: "Black, bottom"}
+LAYOUTS = [
+    {"model": "Pi 4 Model B", "hub": ("1-1", "2109", "3431"), "lan": "right", "where": BLUE_BLACK, "blue": True,
+     "usb": {1: ["1-1.1", "2-1"], 2: ["1-1.2", "2-2"], 3: ["1-1.3"], 4: ["1-1.4"]}, "switch": True},
+    {"model": "Pi 5 Model B", "hub": ("usb3", "1d6b", "0002"), "lan": "left", "where": BLUE_BLACK, "blue": True,
+     "usb": {1: ["3-1", "4-1"], 2: ["1-1", "2-1"], 3: ["1-2"], 4: ["3-2"]}, "switch": False},
+    {"model": "Pi 3 Model B Plus", "hub": ("1-1", "0424", "2514"), "lan": "left", "where": BY_LAN, "blue": False,
+     "usb": {1: ["1-1.1.2"], 2: ["1-1.1.3"], 3: ["1-1.3"], 4: ["1-1.2"]}, "switch": False},
+    {"model": "Pi 3 Model B Rev", "hub": ("1-1", "0424", "9514"), "lan": "left", "where": BY_LAN, "blue": False,
+     "usb": {1: ["1-1.2"], 2: ["1-1.3"], 3: ["1-1.4"], 4: ["1-1.5"]}, "switch": False},
+    {"model": "Pi 2 Model B Rev", "hub": ("1-1", "0424", "9514"), "lan": "left", "where": BY_LAN, "blue": False,
+     "usb": {1: ["1-1.2"], 2: ["1-1.3"], 3: ["1-1.4"], 4: ["1-1.5"]}, "switch": False},
+]
 PORT_STOPS = {"dump1090-fa": "Airplanes", "dump978-fa": "UAT aircraft and ground stations",
               "ais-catcher": "Ships", APRS_SERVICE: "APRS stations"}
 _port = {"requested": 0.0}
 
 
+def port_layout():
+    """This Pi's entry in LAYOUTS, or None for a model that isn't there."""
+    model = _model()
+    return next((x for x in LAYOUTS if x["model"] in model), None)
+
+
 def ports_supported():
-    """Only the Pi 4 Model B: other models have other sockets, numbered another way."""
-    hub = os.path.join(USB_DEVICES, "1-1")
-    return "Pi 4 Model B" in _model() and (read(hub + "/idVendor"), read(hub + "/idProduct")) == ("2109", "3431")
+    """The model is known, and its USB hub is the one that LAYOUTS describes."""
+    lay = port_layout()
+    if not lay:
+        return False
+    hub = os.path.join(USB_DEVICES, lay["hub"][0])
+    return (read(hub + "/idVendor"), read(hub + "/idProduct")) == lay["hub"][1:]
+
+
+def ports_switchable():
+    """Only on a Pi 4 Model B so far. On a Pi 2 or 3, turning one port off can cut them all."""
+    lay = port_layout()
+    return bool(lay and lay["switch"])
+
+
+def _port_parent(name):
+    """The hub and port number behind a socket's name: 1-1.2 is port 2 of 1-1, 3-1 is port 1 of usb3."""
+    hub, _, port = name.rpartition("." if "." in name else "-")
+    return (hub if "." in name else "usb" + hub), int(port)
 
 
 def port_switches(n):
     """The files that turn a socket off: its USB 2 side, then (blue sockets) its USB 3 side."""
-    paths = [os.path.join(USB_DEVICES, "1-1:1.0/1-1-port%d/disable" % n)]
-    if n in (1, 2):
-        paths.append(os.path.join(USB_DEVICES, "2-0:1.0/usb2-port%d/disable" % n))
+    paths = []
+    for name in port_layout()["usb"][n] if ports_switchable() else ():
+        hub, port = _port_parent(name)
+        intf = hub[3:] + "-0:1.0" if hub.startswith("usb") else hub + ":1.0"
+        paths.append(os.path.join(USB_DEVICES, "%s/%s-port%d/disable" % (intf, hub, port)))
     return [p for p in paths if os.path.exists(p)]
 
 
 def port_of(usb_port):
     """The socket (1-4) that a USB device such as 1-1.2 or 1-1.3.4 is on, or None."""
-    m = re.match(r"(?:1-1\.|2-)([1-4])(?:\.|\Z)", usb_port or "")
-    return int(m.group(1)) if m else None
+    lay = port_layout()
+    return next((n for n, names in (lay["usb"].items() if lay else ())
+                 if any(usb_port == x or (usb_port or "").startswith(x + ".") for x in names)), None)
 
 
 def port_devices(n):
@@ -1509,7 +1551,7 @@ def port_protected(n):
 def load_ports_off():
     """{port: {"since", "name", "pic", "serials"}} for the ports turned off from the page."""
     data = _load_json(PORTS_OFF_FILE)
-    if not isinstance(data, dict):
+    if not isinstance(data, dict) or not ports_switchable():     # or the SD card moved to another model
         return {}
     return {int(k): v for k, v in data.items() if k in ("1", "2", "3", "4") and isinstance(v, dict)}
 
@@ -1549,7 +1591,7 @@ def port_set(n, on):
 def apply_ports_off():
     """As root: turn off again the ports that were off (after a reboot or a USB power cycle)."""
     off = load_ports_off()
-    if not off or not ports_supported():
+    if not off or not ports_supported():       # none are ever off unless this Pi can switch them
         return
     for n in sorted(off):
         why = port_protected(n)
@@ -1568,23 +1610,24 @@ class _CtrlTransfer(ctypes.Structure):
 def ports_connected():
     """As root: sockets where the hub feels something plugged in, even if it never answers.
     Asks only the hub (a standard "get port status"), never the radios."""
-    hub = os.path.join(USB_DEVICES, "1-1")
     found = set()
-    try:
-        fd = os.open("/dev/bus/usb/%03d/%03d" % (int(read(hub + "/busnum")), int(read(hub + "/devnum"))), os.O_RDWR)
-    except (OSError, ValueError):
-        return found
-    try:
-        code = (3 << 30) | (ctypes.sizeof(_CtrlTransfer) << 16) | (ord("U") << 8)      # USBDEVFS_CONTROL
-        for n in PORT_WHERE:
+    code = (3 << 30) | (ctypes.sizeof(_CtrlTransfer) << 16) | (ord("U") << 8)      # USBDEVFS_CONTROL
+    for n, names in port_layout()["usb"].items():
+        hub, port = _port_parent(names[0])
+        hub = os.path.join(USB_DEVICES, hub)
+        try:
+            fd = os.open("/dev/bus/usb/%03d/%03d" % (int(read(hub + "/busnum")), int(read(hub + "/devnum"))), os.O_RDWR)
+        except (OSError, ValueError):
+            continue
+        try:
             buf = ctypes.create_string_buffer(4)
-            fcntl.ioctl(fd, code, _CtrlTransfer(0xA3, 0, 0, n, 4, 1000, ctypes.addressof(buf)))
+            fcntl.ioctl(fd, code, _CtrlTransfer(0xA3, 0, 0, port, 4, 1000, ctypes.addressof(buf)))
             if buf.raw[0] & 1:
                 found.add(n)
-    except OSError:
-        pass
-    finally:
-        os.close(fd)
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
     return found
 
 
@@ -1642,8 +1685,8 @@ def ports_data():
     result = _load_json(os.path.join(RUN_DIR, PORT_RESULT))
     if not isinstance(result, dict) or time.time() - result.get("time", 0) > 60:
         result = None
-    ports = []
-    for n, where in PORT_WHERE.items():
+    ports, lay, switch = [], port_layout(), ports_switchable()
+    for n, where in lay["where"].items():
         d = describe_port(n, radios, connected)
         saved = off.get(n)
         if saved and not port_devices(n):
@@ -1656,10 +1699,12 @@ def ports_data():
             d["kind"] = "ok" if c["state"] == "green" else "bad"
             d["text"] = {"green": "Receiving", "red": "Waiting for a replug"}.get(
                 c["state"], "No signal" if c["service_state"] == "active" else "Its decoder isn't running")
-        locked = "" if saved else port_protected(n)
+        locked = "" if saved or not switch else port_protected(n)
         ports.append({"n": n, "where": where, "name": d["name"], "pic": d["pic"], "serial": d["serial"],
-                      "kind": d["kind"], "text": d["text"], "warn": d.get("warn", ""), "on": not saved, "locked": locked})
-    return {"show": True, "ports": ports, "can": restart_ready() and all(port_switches(n) for n in PORT_WHERE),
+                      "kind": d["kind"], "text": d["text"], "warn": d.get("warn", ""), "on": not saved, "locked": locked,
+                      "blue": lay["blue"] and n < 3})
+    return {"show": True, "ports": ports, "model": _model().split(" Rev")[0], "lan": lay["lan"], "switch": switch,
+            "can": switch and restart_ready() and all(port_switches(n) for n in lay["usb"]),
             "busy": _port_busy(result), "result": result}
 
 
@@ -1670,7 +1715,7 @@ def _port_busy(result):
 
 def request_port(n, on):
     """Returns (http status, message)."""
-    if n not in PORT_WHERE or isinstance(n, bool):
+    if n not in (1, 2, 3, 4) or isinstance(n, bool):
         return 400, "Unknown port"
     if not ports_supported() or not port_switches(n):
         return 503, "This Pi can't turn single ports off"
@@ -3225,21 +3270,24 @@ async function tickHome(){
  try{const r=await fetch('/home.json',{cache:'no-store'}); H = await r.json(); renderHome();}catch(e){}
 }
 let P = null, portAsk = null, portMsg = null, portHtml = '';
-const PORT_AT = {1:'232 52', 2:'232 158', 3:'46 52', 4:'46 158'};
+// The network port is on the right of a Pi 4 and on the left of a Pi 2, 3 and 5.
+const PORT_AT = {right:{pair:[220, 34], lan:0}, left:{pair:[248, 434], lan:-380}};
 const PORT_COLOR = {ok:'#4cce78', bad:'#f0b040', empty:'#a3afbb', other:'#7cc4ff'};
 function renderPorts(){
  const j = P; document.getElementById('portsec').hidden = !j.show; if(!j.show) return;
  const color = p => p.on ? PORT_COLOR[p.kind] : '#ff8a80';
  const short = s => s.length > 10 ? s.slice(0, 9) + '…' : s;
- const pic = `<div class="pic"><svg viewBox="0 0 640 300" role="img" aria-label="The USB and network side of a Raspberry Pi 4. ${esc(j.ports.map(p => 'Port ' + p.n + ', ' + p.where + ': ' + p.name + ', ' + (p.on ? 'on' : 'off')).join('. '))}">
+ const at = PORT_AT[j.lan], px = p => at.pair[p.n < 3 ? 0 : 1] + 12, py = p => p.n % 2 ? 52 : 158;
+ document.getElementById('portsh').textContent = 'USB ports · ' + j.model;
+ const pic = `<div class="pic"><svg viewBox="0 0 640 300" role="img" aria-label="The USB and network side of a ${esc(j.model)}. ${esc(j.ports.map(p => 'Port ' + p.n + ', ' + p.where + ': ' + p.name + ', ' + (p.on ? 'on' : 'off')).join('. '))}">
   <rect x="14" y="262" width="612" height="18" rx="5" fill="#2c8f4e"/><rect x="14" y="272" width="612" height="8" rx="4" fill="#8f9a3a"/>
-  <rect x="34" y="40" width="172" height="226" rx="8" fill="#b9bfc6"/><rect x="220" y="40" width="172" height="226" rx="8" fill="#b9bfc6"/>
-  <rect x="408" y="72" width="204" height="194" rx="8" fill="#b9bfc6"/><path d="M432 100h156v128h-34v20h-88v-20h-34z" fill="#0c0f12"/>
+  ${at.pair.map(x => `<rect x="${x}" y="40" width="172" height="226" rx="8" fill="#b9bfc6"/>`).join('')}
+  <g transform="translate(${at.lan})"><rect x="408" y="72" width="204" height="194" rx="8" fill="#b9bfc6"/><path d="M432 100h156v128h-34v20h-88v-20h-34z" fill="#0c0f12"/>
   <path d="M462 100v22M476 100v22M490 100v22M504 100v22M518 100v22M532 100v22M546 100v22M560 100v22" stroke="#c9a24a" stroke-width="4"/>
   <rect x="432" y="232" width="28" height="16" fill="#39a85c"/><rect x="560" y="232" width="28" height="16" fill="#d9b430"/>
-  <text x="510" y="180" text-anchor="middle" font-size="20" font-weight="600" fill="#c3ccd5">Network</text>
-  ${j.ports.map(p => `<g transform="translate(${PORT_AT[p.n]})"><rect width="148" height="94" rx="5" fill="#0c0f12" stroke="${color(p)}" stroke-width="5"${p.on ? '' : ' stroke-dasharray="9 6"'}/>
-   <rect x="12" y="9" width="124" height="15" rx="2" fill="${p.n < 3 ? '#2f9be8' : '#4a525b'}"/>
+  <text x="510" y="180" text-anchor="middle" font-size="20" font-weight="600" fill="#c3ccd5">Network</text></g>
+  ${j.ports.map(p => `<g transform="translate(${px(p)} ${py(p)})"><rect width="148" height="94" rx="5" fill="#0c0f12" stroke="${color(p)}" stroke-width="5"${p.on ? '' : ' stroke-dasharray="9 6"'}/>
+   <rect x="12" y="9" width="124" height="15" rx="2" fill="${p.blue ? '#2f9be8' : '#4a525b'}"/>
    <text x="74" y="55" text-anchor="middle" font-size="23" font-weight="700" fill="#fff">${esc(short(p.pic))}</text>
    <text x="74" y="80" text-anchor="middle" font-size="18" font-weight="600" fill="${color(p)}">${p.n} · ${p.on ? 'On' : 'Off'}</text></g>`).join('')}</svg></div>`;
  const rows = j.ports.map(p => {
@@ -3258,7 +3306,8 @@ function renderPorts(){
  box.innerHTML = html;
  if(had){ const b = box.querySelector(`button[data-port="${had}"][data-do="cancel"]`) || box.querySelector(`button[data-port="${had}"]:not(:disabled)`); if(b) b.focus({preventScroll:true}); }
  document.getElementById('porthelp').textContent = j.can
-  ? 'Turning a port off disconnects that device from the Pi. The stick may still get power, because a Pi 4 can only cut power to all four ports together. Ports you turn off stay off after a reboot, and the watchdog leaves them alone.'
+  ? 'The picture is as you look into the ports with the board flat. Turning a port off disconnects that device from the Pi. The stick may still get power, because a Pi 4 can only cut power to all four ports together. Ports you turn off stay off after a reboot, and the watchdog leaves them alone.'
+  : !j.switch ? 'The picture is as you look into the ports with the board flat. SkyHarbor can only turn single ports off on a Raspberry Pi 4 Model B.'
   : 'The Turn off buttons need the one-time setup (sudo python3 /opt/sdr-status/sdr_status.py --setup) and a current Raspberry Pi OS.';
 }
 async function tickPorts(){ try{ P = await (await fetch('/ports.json', {cache:'no-store'})).json(); renderPorts(); }catch(e){} }

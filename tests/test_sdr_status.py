@@ -347,9 +347,36 @@ class Ports(unittest.TestCase):
             self.assertIsNone(s.PORT_RE.match(bad))
 
     def test_other_models_do_not_show_it(self):
+        for model in ("Raspberry Pi 400 Rev 1.0", "Raspberry Pi 500 Rev 1.0", "Raspberry Pi Model B Rev 2",
+                      "Raspberry Pi Compute Module 4 Rev 1.0", "Raspberry Pi 5 Model B Rev 1.0", ""):    # Pi 5: hub not found
+            with mock.patch.object(s, "_model", return_value=model):
+                self.assertEqual(s.ports_data(), {"show": False}, model)
+                self.assertEqual(s.request_port(2, False)[0], 503, model)
+
+    def test_each_model_has_its_own_picture(self):
+        for model, hub, lan, where in (
+                (PI2, ("1-1", "0424", "9514"), "left", {"1-1.2": 1, "1-1.3": 2, "1-1.4": 3, "1-1.5.1": 4, "1-1.1": None}),
+                (PI3, ("1-1", "0424", "2514"), "left", {"1-1.1.2": 1, "1-1.1.3": 2, "1-1.3": 3, "1-1.2": 4, "1-1.1.1": None}),
+                ("Raspberry Pi 3 Model B Rev 1.2", ("1-1", "0424", "9514"), "left", {"1-1.2": 1, "1-1.5": 4}),
+                ("Raspberry Pi 5 Model B Rev 1.0", ("usb3", "1d6b", "0002"), "left",
+                 {"3-1": 1, "4-1": 1, "1-1": 2, "2-1.4": 2, "1-2": 3, "3-2": 4, "usb1": None})):
+            with self.subTest(model), mock.patch.object(s, "_model", return_value=model):
+                self.device(hub[0], idVendor=hub[1], idProduct=hub[2])
+                self.assertEqual({k: s.port_of(k) for k in where}, where)
+                j = s.ports_data()
+                self.assertEqual((j["show"], j["lan"], j["can"], len(j["ports"])), (True, lan, False, 4))
+                self.assertEqual(j["model"], model.split(" Rev")[0])
+                self.assertEqual([p["blue"] for p in j["ports"]], [True, True, False, False] if "Pi 5" in model else [False] * 4)
+                self.assertEqual((s.request_port(2, False)[0], s.switch_port(2, False)[0]), (503, False))
+
+    def test_off_ports_are_forgotten_on_another_model(self):
+        s.switch_port(2, False)
         with mock.patch.object(s, "_model", return_value=PI3):
-            self.assertEqual(s.ports_data(), {"show": False})
-            self.assertEqual(s.request_port(2, False)[0], 503)
+            self.assertEqual((s.off_serials(), s.load_ports_off()), (set(), {}))
+        self.assertEqual(s.off_serials(), {"A"})
+
+    def test_hub_behind_a_socket(self):
+        self.assertEqual([s._port_parent(x) for x in ("1-1.2", "1-1.1.3", "3-1")], [("1-1", 2), ("1-1.1", 3), ("usb3", 1)])
 
 
 class ProtectedPorts(unittest.TestCase):
@@ -357,7 +384,8 @@ class ProtectedPorts(unittest.TestCase):
         paths = {"/sys/block/sda": "/sys/devices/x/usb2/2-1/2-1:1.0/host0/block/sda",
                  "/sys/class/net/wlan1": "/sys/devices/x/usb1/1-1/1-1.3/1-1.3.2/1-1.3.2:1.0/net/wlan1",
                  "/sys/class/net/eth0": "/sys/devices/platform/scb/fd580000.ethernet/net/eth0"}
-        with mock.patch.object(s.glob, "glob", lambda g: [p for p in paths if p.startswith(g[:-1])]), \
+        with mock.patch.object(s, "_model", return_value=PI4), \
+                mock.patch.object(s.glob, "glob", lambda g: [p for p in paths if p.startswith(g[:-1])]), \
                 mock.patch.object(s.os.path, "realpath", paths.get):
             self.assertEqual([bool(s.port_protected(n)) for n in (1, 2, 3, 4)], [True, False, True, False])
 

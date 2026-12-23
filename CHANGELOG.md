@@ -2,6 +2,13 @@
 
 All notable changes to Pi SkyHarbor Feeder (formerly pi-sdr-feeder). Newest first.
 
+## 2.9.0 — 2026-12-22
+
+- **The USB ports picture now matches your Pi.** SkyHarbor reads the model and draws its sockets where they really are, with what's plugged into each: Pi 2 Model B, Pi 3 Model B and B+, Pi 4 Model B and Pi 5. The heading names the model.
+- **Turning a port off still works on a Pi 4 Model B only.** The other models show the picture without buttons. On a Pi 2 or 3, turning one port off can cut the power to all of them.
+- Port numbers now mean the same on every model: 1 and 2 are next to the network port (top, bottom), 3 and 4 are the other pair. A Pi 4's numbers haven't changed.
+- The socket positions come from other people's published notes. Tested with simulated Pis only. Any other model, such as a Pi 400, doesn't show the section.
+
 ## 2.8.0 — 2026-12-22
 
 - **New on the Status page: USB ports (Pi 4 Model B).** A picture of the Pi's four USB sockets shows what's plugged into each one, and each has a **Turn off** and **Turn on** button. Use it to shut out a stick that's failing when the Pi is hard to reach.
