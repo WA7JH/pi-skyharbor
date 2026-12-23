@@ -35,7 +35,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = 8095
-VERSION = "2.9.1"
+VERSION = "2.9.2"
 
 # One entry per dongle, matched by the serial number written to its EEPROM.
 # The installer writes /opt/sdr-status/dongles.json; these are the defaults.
@@ -510,7 +510,10 @@ def aircraft_counts(path):
 
 def status():
     now = time.time()
-    usb = usb_dongles()
+    usb, listed = usb_dongles(), usb_list()
+    for u in listed:                     # of radios that share a serial, show the one that's working
+        if u.get("in_use") and u["serial"] in usb:
+            usb[u["serial"]] = u
     off = off_serials()
     cards = []
     for d in DONGLES:
@@ -555,9 +558,9 @@ def status():
         cards.append(card)
     known = {d["serial"] for d in DONGLES}
     others = [{"serial": u["eff"] or "(none)", "usb_port": u["usb_port"], "product": u["product"]}
-              for u in usb_list() if u["eff"] not in known]
+              for u in listed if u["eff"] not in known]
     return {"host": socket.gethostname(), "time": time.strftime("%H:%M:%S"), "version": VERSION,
-            "dongles": cards, "others": others, "drones": drone_card(),
+            "dongles": cards, "others": others, "shared": shared_serials(listed), "drones": drone_card(),
             "can_restart": restart_ready(), "restartable": restart_labels(),
             "update": _upd["latest"] if update_available() else None}
 
@@ -1969,6 +1972,36 @@ def _page_cards():
         return {}
 
 
+def watch_shared(st, d, usb, need, warn):
+    """Radios that share a job's serial look like one radio, so count them: warn once that they
+    share it, and again if one goes. Only warns: nobody can tell which of them is which.
+    st["shared"] is {serial: {"ports": [...], "checks": n}}; warn(event, title, text, urgent)."""
+    s, shared = d["serial"], st.setdefault("shared", {})
+    here = sorted(u["usb_port"] for u in usb if u["eff"] == s)
+    if not here:
+        return                                       # all gone: that's an ordinary drop
+    taken, off = {u["usb_port"] for u in usb}, load_ports_off()
+    before = shared.get(s)
+    if before:
+        # Not gone: one that has its own number now, or whose port was turned off.
+        gone = [p for p in before["ports"] if p not in taken and port_of(p) not in off]
+        if gone and len(here) < len(before["ports"]):
+            before["checks"] += 1
+            if before["checks"] < need:
+                return
+            warn("DROPPED", "%s radio dropped" % d.get("name", "radio"),
+                 "One of the %d radios with serial %s (%s) is gone from USB (last seen on %s). Still there: %s"
+                 % (len(before["ports"]), s, d.get("name", "radio"), ", ".join(gone), ", ".join(here)), True)
+    elif len(here) > 1:
+        warn("SAME SERIAL", "radios share a serial",
+             "%d radios have serial %s (%s), on USB ports %s. The decoder could use the wrong one. "
+             "Give each its own number in Radio setup" % (len(here), s, d.get("name", "radio"), ", ".join(here)), False)
+    if len(here) > 1:
+        shared[s] = {"ports": here, "checks": 0}
+    else:
+        shared.pop(s, None)
+
+
 def watchdog():
     """One check (run once a minute as root by skyharbor-watchdog.timer)."""
     if os.geteuid() != 0:
@@ -2009,8 +2042,9 @@ def watchdog():
         return "%s %s (%s)" % (d.get("name", "radio"), d.get("band", ""), d["serial"])
 
     def radios():
-        """Plugged-in dongles by serial. A new serial counts before the dongle is replugged."""
-        return {u["eff"]: u for u in usb_list()}
+        """Plugged-in dongles by serial. A new serial counts before the dongle is replugged.
+        Of dongles that share a serial, the one in use counts."""
+        return {u["eff"]: u for u in sorted(usb_list(), key=lambda u: bool(u.get("in_use")))}
 
     try:                                 # first, so a port that's off never counts as a dropped radio
         apply_ports_off()
@@ -2043,6 +2077,16 @@ def watchdog():
                 m["checks"] += 1
 
         need = max(1, wd_num(c, "MISSING_CHECKS"))
+
+        def warn(event, title, text, urgent):
+            wd_log(event, text, hl())
+            wd_alert(c, title, text + ".", urgent=urgent)
+        try:
+            plugged = usb_list()
+            for d in DONGLES:
+                watch_shared(st, d, plugged, need, warn)
+        except Exception as e:           # never let this stop the rest of the check
+            print("shared serials: %r" % e)
         down = [d for d in DONGLES if st["missing"].get(d["serial"], {}).get("checks", 0) >= need]
         for d in down:
             m = st["missing"][d["serial"]]
@@ -2534,6 +2578,14 @@ def usb_list():
             out.append({"serial": serial, "pending": pending, "eff": pending or serial, "usb_port": port,
                         "node": node, "in_use": in_use, "product": read(dev + "/product") or "RTL-SDR"})
     return out
+
+
+def shared_serials(usb):
+    """[{"serial", "ports"}] for every serial that more than one plugged-in radio has."""
+    ports = collections.defaultdict(list)
+    for u in usb:
+        ports[u["eff"]].append(u["usb_port"])
+    return [{"serial": s or "(none)", "ports": sorted(p)} for s, p in sorted(ports.items()) if len(p) > 1]
 
 
 def radio_result():
@@ -3210,7 +3262,7 @@ function renderStatus(){
     ${btn ? `<div class="acts">${btn}</div>` : ''}
    </div></section>`}).join('') + droneCard(j.drones);
  j.dongles.forEach(d=>prev[d.serial]=d.per_min);
- document.getElementById('others').innerHTML = j.others.length ? 'Other SDRs detected: ' + j.others.map(x=>`<span class="mono">${esc(x.serial)}</span> on USB ${esc(x.usb_port)}`).join(', ') + ' · <a href="/radios" style="color:var(--link)">Set it up in Radio setup</a>' : '';
+ document.getElementById('others').innerHTML = j.shared.map(x => `<div style="color:#f0b040;margin-bottom:6px"><b>${x.ports.length} SDRs share serial <span class="mono">${esc(x.serial)}</span></b> (USB ${esc(x.ports.join(', '))}), so SkyHarbor can't tell them apart. <a href="/radios" style="color:var(--link)">Give each its own number in Radio setup</a></div>`).join('') + (j.others.length ? 'Other SDRs detected: ' + j.others.map(x=>`<span class="mono">${esc(x.serial)}</span> on USB ${esc(x.usb_port)}`).join(', ') + ' · <a href="/radios" style="color:var(--link)">Set it up in Radio setup</a>' : '');
  if(!scrolled && location.hash){ scrolled = true; const el = document.getElementById(location.hash.slice(1)); if(el) el.scrollIntoView(); }
 }
 let droneMsg = '';
@@ -3382,7 +3434,7 @@ document.addEventListener('click', async e => {
  await tickPorts(); tick(); tickWd();
  setTimeout(() => { if(portMsg && portMsg.port === n){ portMsg = null; renderPorts(); } }, 20000);
 });
-const WD_DOT = {'DROPPED':' down', 'GAVE UP':' down', 'NOT RESET':' down', 'POWER CYCLE':' amber', 'RESTART':' amber', 'PORT OFF':' amber', 'PORT ON':'', 'BACK':''};
+const WD_DOT = {'DROPPED':' down', 'GAVE UP':' down', 'NOT RESET':' down', 'SAME SERIAL':' amber', 'POWER CYCLE':' amber', 'RESTART':' amber', 'PORT OFF':' amber', 'PORT ON':'', 'BACK':''};
 function renderWd(w){
  const el = document.getElementById('wd');
  if(!w.installed){ el.innerHTML = `<div class="item"><span class="dot amber"></span><div class="grow">Not set up yet

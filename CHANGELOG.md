@@ -2,6 +2,15 @@
 
 All notable changes to Pi SkyHarbor Feeder (formerly pi-sdr-feeder). Newest first.
 
+## 2.9.2 — 2026-12-23
+
+- **The Status page now warns when SDRs share a serial number,** with the USB ports they're on and a link to Radio setup, where **Give each its own number** fixes it.
+- **The watchdog now notices when one of them drops off.** Before, it saw the other one and thought nothing was wrong. It logs and alerts for radios that share a job's serial: once when it first sees them, and again if one goes. It can't tell which is which, so it doesn't switch USB power for that.
+- When two share a serial, the radio card shows the USB port of the one in use.
+- Nothing is renumbered unless you press the button.
+- In `status.json`, there's a new `shared` list. Nothing in it was renamed or removed.
+- Tested with simulated radios only.
+
 ## 2.9.1 — 2026-12-23
 
 Three fixes to the USB port buttons (Pi 4 Model B).

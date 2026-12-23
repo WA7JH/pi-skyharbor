@@ -175,6 +175,7 @@ SkyHarbor checks every radio once a minute. If one drops off USB, it turns the P
 - Every drop, power cycle and restart is listed in the **Watchdog** section of the Status page and in `/var/log/skyharbor-watchdog.log`, with the Pi's temperature and power flag at that moment.
 - **Phone alerts:** install the free ntfy app, subscribe to a topic name nobody could guess, and put it after `NTFY_TOPIC=` in `/etc/skyharbor-watchdog.conf`. No restart needed.
 - Turn it off with `ENABLED=0` in the same file.
+- **Radios that share a serial number:** if two have the same number as one of your jobs, it tells you once, and again if one of them drops off. It can't tell which is which, so it doesn't switch USB power for that. Give each its own number in Radio setup.
 - **Its limits:** a hub with its own power supply keeps its dongles powered, so there the watchdog can only reconnect them. If the Pi runs from a USB drive, the watchdog never touches USB power. Anything else on the Pi's USB ports, such as a USB Wi-Fi adapter, also loses power for those 20 seconds.
 - It stays out of the way while Radio setup or the installer is writing to a dongle.
 

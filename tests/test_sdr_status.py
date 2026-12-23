@@ -178,6 +178,120 @@ class Watchdog(unittest.TestCase):
         self.assertEqual((self.cycles, len(self.gave_up())), (0, 1))
 
 
+class SharedSerials(Watchdog):
+    """Two radios with the same serial. Also runs every Watchdog test, with list-based radios."""
+
+    def setUp(self):
+        super().setUp()
+        self.extra, self.alerts = [], []
+        plain = s.usb_list
+        for name, new in {"usb_list": lambda: plain() + self.extra,
+                          "wd_alert": lambda c, title, text, urgent=False: self.alerts.append(title)}.items():
+            p = mock.patch.object(s, name, new)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def twin(self, serial="A", port="1-1.3", in_use=False):
+        return {"eff": serial, "usb_port": port, "pending": False, "in_use": in_use}
+
+    def test_told_once_and_again_when_one_drops(self):
+        self.extra = [self.twin()]
+        self.run_minutes(10)
+        self.assertEqual([e for e, _ in self.events], ["SAME SERIAL"])
+        self.assertIn("1-1.3, 1-1.A", self.events[0][1])
+        self.extra = []
+        self.run_minutes(1)
+        self.assertEqual(len(self.events), 1)                 # one missed check isn't a drop yet
+        self.run_minutes(10)
+        self.assertEqual([e for e, _ in self.events], ["SAME SERIAL", "DROPPED"])
+        self.assertIn("last seen on 1-1.3", self.events[1][1])
+        self.assertEqual((self.alerts, self.cycles), (["radios share a serial", "ADS-B radio dropped"], 0))
+
+    def test_a_blip_is_not_a_drop(self):
+        for extra in ([self.twin()], [], [self.twin()], [], [self.twin()]):
+            self.extra = extra
+            self.run_minutes(1)
+        self.assertEqual([e for e, _ in self.events], ["SAME SERIAL"])
+
+    def test_numbering_or_moving_one_is_not_a_drop(self):
+        self.extra = [self.twin()]
+        self.run_minutes(2)
+        self.extra = [self.twin(port="1-1.2")]                # moved
+        self.run_minutes(5)
+        self.extra = [self.twin("SKY00001", "1-1.2")]         # has its own number now
+        self.run_minutes(5)
+        self.extra = []                                       # a spare without a job, unplugged
+        self.run_minutes(5)
+        self.assertEqual([e for e, _ in self.events], ["SAME SERIAL"])
+
+    def test_a_port_turned_off_is_not_a_drop(self):
+        self.extra = [self.twin()]
+        self.run_minutes(2)
+        s.save_ports_off({3: {"serials": ["A"]}})
+        self.extra = []
+        self.run_minutes(5)
+        self.assertEqual([e for e, _ in self.events], ["SAME SERIAL"])
+        self.assertEqual(s.off_serials(), set())              # the other A is still looked after
+        self.usb = {"B"}
+        self.run_minutes(5)
+        self.assertIn("DROPPED", [e for e, _ in self.events])
+
+    def test_all_of_them_gone_is_an_ordinary_drop(self):
+        self.extra = [self.twin()]
+        self.run_minutes(2)
+        self.usb, self.extra = {"B"}, []
+        self.run_minutes(4)
+        self.assertEqual([e for e, _ in self.events][:3], ["SAME SERIAL", "DROPPED", "POWER CYCLE"])
+
+    def test_spares_that_share_a_serial_raise_no_alert(self):
+        self.extra = [self.twin("00000001", "1-1.2"), self.twin("00000001", "1-1.3")]
+        self.run_minutes(3)
+        self.extra.pop()
+        self.run_minutes(5)
+        self.assertEqual((self.events, self.alerts), ([], []))
+
+    def test_the_one_in_use_counts(self):
+        self.extra = [self.twin(port="1-1.0", in_use=True)]
+        self.run_minutes(1)
+        with open(self.state) as f:
+            self.assertEqual(json.load(f)["ports"]["A"], "1-1.0")
+
+    def test_list_for_the_page(self):
+        usb = [self.twin("", "1-1.4"), self.twin("X", "1-1.2"), self.twin("X", "1-1.1"), self.twin("", "1-1.3"), self.twin("Y", "2-1")]
+        self.assertEqual(s.shared_serials(usb), [{"serial": "(none)", "ports": ["1-1.3", "1-1.4"]},
+                                                 {"serial": "X", "ports": ["1-1.1", "1-1.2"]}])
+
+
+class Numbering(unittest.TestCase):
+    """number_radios(): sticks that share a serial each get their own."""
+
+    def number(self, *radios):
+        usb = [{"eff": e, "usb_port": p, "in_use": used} for e, p, used in radios]
+        written = {}
+
+        def write(port, old, new):
+            u = next(x for x in usb if x["usb_port"] == port)
+            self.assertEqual((u["eff"], u["in_use"]), (old, False))
+            self.assertNotIn(new, [x["eff"] for x in usb])
+            u["eff"] = written[port] = new
+            return True, "ok"
+        with mock.patch.object(s, "usb_list", lambda: [dict(u) for u in usb]), mock.patch.object(s, "write_serial", write):
+            result = s.number_radios()
+        self.assertEqual(s.shared_serials(usb), [])
+        return written, result
+
+    def test_new_sticks(self):
+        written, result = self.number(("00000001", "1-1.1", False), ("00000001", "1-1.2", False), ("SKY00001", "1-1.3", False))
+        self.assertEqual(written, {"1-1.1": "SKY00002", "1-1.2": "SKY00003"})
+        self.assertTrue(result["ok"])
+
+    def test_the_radio_doing_the_job_keeps_its_serial(self):
+        self.assertEqual(self.number(("00001090", "1-1.1", False), ("00001090", "1-1.2", True))[0], {"1-1.1": "SKY00001"})
+
+    def test_nothing_to_do(self):
+        self.assertEqual(self.number(("00001090", "1-1.1", True), ("00000162", "1-1.2", True))[0], {})
+
+
 class Ports(unittest.TestCase):
     """The USB ports section, on a simulated Pi 4 with a fake /sys/bus/usb/devices."""
 
