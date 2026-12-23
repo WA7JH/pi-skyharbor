@@ -2,6 +2,13 @@
 
 All notable changes to Pi SkyHarbor Feeder (formerly pi-sdr-feeder). Newest first.
 
+## 2.6.1 — 2026-12-22
+
+- **Turning off an aircraft layer now hides its emergencies too,** as in CommsUnit 3.54.0. An aircraft sending 7500, 7600 or 7700 shows only while the layer it was heard on, **Aircraft 1090** or **Aircraft UAT 978**, is ticked. Before, it always showed.
+- **With the layer off, there is no warning of an aircraft emergency:** no red aircraft and no banner. Your browser remembers an unticked box, so check the legend if you rely on the warning.
+- An aircraft heard on both stays in the banner while either box is ticked. Ticking a box brings its emergencies and the banner back at once.
+- With the layer on, nothing changes, and turning off labels still doesn't hide an emergency.
+
 ## 2.6.0 — 2026-12-22
 
 - **The map now uses [CommsUnit](https://github.com/WA7JH/commsunit)'s symbols.** Aircraft are drawn by type, from a Cessna or a PC-12 to a helicopter with the right number of rotor blades, in their airline's color. Ships are drawn by kind, including Washington State Ferries, Kitsap Transit fast ferries and the Coast Guard. Drones and APRS stations have their own symbols too.

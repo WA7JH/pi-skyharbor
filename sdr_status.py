@@ -35,7 +35,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = 8095
-VERSION = "2.6.0"
+VERSION = "2.6.1"
 
 # One entry per dongle, matched by the serial number written to its EEPROM.
 # The installer writes /opt/sdr-status/dongles.json; these are the defaults.
@@ -2982,16 +2982,16 @@ L.tileLayer('tiles/{z}/{x}/{y}.png', {
   maxZoom: 19,
   attribution:'&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'}).addTo(map);
 let last = null;             // the newest map.json, to draw again after zooming
+let em = [];                 // the aircraft in it that send an emergency code, on the map or not
 const layers = {a1090:L.layerGroup().addTo(map), uat:L.layerGroup().addTo(map),
-  ship:L.layerGroup().addTo(map), fixed:L.layerGroup(), aprs:L.layerGroup().addTo(map), drone:L.layerGroup().addTo(map),
-  emerg:L.layerGroup().addTo(map)};      // no checkbox: an emergency always shows
+  ship:L.layerGroup().addTo(map), fixed:L.layerGroup(), aprs:L.layerGroup().addTo(map), drone:L.layerGroup().addTo(map)};
 const toggles = {t1090:'a1090', tuat:'uat', tship:'ship', tfixed:'fixed', taprs:'aprs', tdrone:'drone'};
 for (const [id, k] of Object.entries(toggles)) {
   const el = document.getElementById(id);
   try { const v = localStorage.getItem('sh_'+id); if (v !== null) el.checked = v === '1'; } catch(e) {}
   const apply = () => { el.checked ? layers[k].addTo(map) : map.removeLayer(layers[k]);
     try { localStorage.setItem('sh_'+id, el.checked ? '1' : '0'); } catch(e) {} };
-  el.addEventListener('change', apply); apply();
+  el.addEventListener('change', () => { apply(); banner(); }); apply();
 }
 const mapBox = document.getElementById('mapBox'), lblBox = document.getElementById('tlbl');
 lblBox.addEventListener('change', () => { mapBox.classList.toggle('nolbl', !lblBox.checked); mapBox.classList.toggle('nolabels', !lblBox.checked); });
@@ -3051,10 +3051,11 @@ function emIcon(a, name) {
   return L.divIcon({className:'ico', html:`<div style="position:relative"><span class="emring"></span>${svg}<span class="lbl emlbl">${esc(name)} · ${esc(a.squawk)} ${EMERG[a.squawk]}</span></div>`,
     iconSize:[36,36], iconAnchor:[18,18], popupAnchor:[0,-16]});
 }
-// The banner: one line for each aircraft, even if both receivers hear it. Rewritten only when it changes.
+// The banner: one line for each aircraft, even if both receivers hear it. Like the map, it leaves out
+// a layer that's turned off. Rewritten only when it changes.
 let emHtml = '';
-function banner(list) {
-  const seen = new Set(), one = list.filter(e => !seen.has(e.a.hex) && seen.add(e.a.hex));
+function banner() {
+  const seen = new Set(), one = em.filter(e => map.hasLayer(e.layer) && !seen.has(e.a.hex) && seen.add(e.a.hex));
   const html = one.slice(0, 3).map(e => `<div><b>${esc(e.a.squawk)} ${EMERG[e.a.squawk]}</b><span>${esc(e.name)}</span><button type="button" data-em="${esc(e.key)}">Show on map</button></div>`).join('')
     + (one.length > 3 ? `<div>and ${one.length - 3} more</div>` : '');
   if (html === emHtml) return;
@@ -3126,17 +3127,17 @@ function render(j) {
   }
   for (const k in markers) markers[k]._seen = false;
   let n1090 = 0, nuat = 0, nship = 0, nfixed = 0;
-  const em = [];
+  em = [];
   for (const a of j.aircraft) {
     const uat = a.src === 'UAT';
     uat ? nuat++ : n1090++;
-    const name = a.flight || a.hex.toUpperCase(), label = name + (uat ? ' UAT' : ''), key = 'a' + a.src + a.hex;
+    const name = a.flight || a.hex.toUpperCase(), label = name + (uat ? ' UAT' : ''), key = 'a' + a.src + a.hex, layer = uat ? layers.uat : layers.a1090;
     if (EMERG[a.squawk]) {
-      em.push({a, name, key});
-      upsert(key, layers.emerg, [a.lat, a.lon], SYM ? acIcon(key, a, name) : emIcon(a, name), acPopup(a)); markers[key].setZIndexOffset(10000);
+      em.push({a, name, key, layer});
+      upsert(key, layer, [a.lat, a.lon], SYM ? acIcon(key, a, name) : emIcon(a, name), acPopup(a)); markers[key].setZIndexOffset(10000);
       continue;
     }
-    upsert(key, uat ? layers.uat : layers.a1090, [a.lat, a.lon],
+    upsert(key, layer, [a.lat, a.lon],
       SYM ? acIcon(key, a, label) : icon(PLANE, uat ? '#e0a020' : '#4ea3ff', a.track, label, uat ? 'uatlbl' : ''), acPopup(a)); markers[key].setZIndexOffset(0);
   }
   for (const s of j.ships) {
@@ -3166,7 +3167,7 @@ function render(j) {
   }
   document.getElementById('ndrone').textContent = (j.drones || []).length;
   for (const k in markers) if (!markers[k]._seen) { markers[k]._layer.removeLayer(markers[k]); delete markers[k]; delete ents[k]; }
-  banner(em);
+  banner();
   document.getElementById('n1090').textContent = n1090;
   document.getElementById('nuat').textContent = nuat;
   document.getElementById('nship').textContent = nship;
