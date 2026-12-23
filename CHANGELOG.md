@@ -2,6 +2,14 @@
 
 All notable changes to Pi SkyHarbor Feeder (formerly pi-sdr-feeder). Newest first.
 
+## 2.7.0 — 2026-12-22
+
+- **The map now shows emergencies sent without an emergency squawk.** An aircraft can report an emergency, hijacking, radio failure, medical emergency, minimum fuel or a downed aircraft without squawking 7500, 7600 or 7700. It now gets the same large red symbol, ring and banner, on 1090 and UAT.
+- **The label, banner and popup say what it means,** such as "Medical emergency", in place of the aircraft's ordinary squawk. If it also squawks 7500, 7600 or 7700, that code decides the wording.
+- It clears when the aircraft stops sending it. As before, it shows only while its layer is on.
+- **It's what the aircraft sends, not proof of an emergency.** A medical flight can send "Medical emergency" as routine.
+- In `map.json`, each aircraft has a new `emergency` field, as the decoder gives it. Nothing in it was renamed or removed.
+
 ## 2.6.1 — 2026-12-22
 
 - **Turning off an aircraft layer now hides its emergencies too,** as in CommsUnit 3.54.0. An aircraft sending 7500, 7600 or 7700 shows only while the layer it was heard on, **Aircraft 1090** or **Aircraft UAT 978**, is ticked. Before, it always showed.

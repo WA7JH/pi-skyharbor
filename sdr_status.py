@@ -35,7 +35,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = 8095
-VERSION = "2.6.1"
+VERSION = "2.7.0"
 
 # One entry per dongle, matched by the serial number written to its EEPROM.
 # The installer writes /opt/sdr-status/dongles.json; these are the defaults.
@@ -650,7 +650,7 @@ def map_aircraft():
             out.append({"hex": a.get("hex", ""), "flight": (a.get("flight") or "").strip(),
                         "lat": a["lat"], "lon": a["lon"], "alt": alt,
                         "gs": a.get("gs"), "track": a.get("track"),
-                        "squawk": a.get("squawk"), "seen": a.get("seen"), "src": src,
+                        "squawk": a.get("squawk"), "emergency": a.get("emergency"), "seen": a.get("seen"), "src": src,
                         "t": a.get("t") or code, "desc": desc, "cat": a.get("category") or "",
                         "vr": a.get("baro_rate", a.get("geom_rate"))})
     return out
@@ -2982,7 +2982,7 @@ L.tileLayer('tiles/{z}/{x}/{y}.png', {
   maxZoom: 19,
   attribution:'&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'}).addTo(map);
 let last = null;             // the newest map.json, to draw again after zooming
-let em = [];                 // the aircraft in it that send an emergency code, on the map or not
+let em = [];                 // the aircraft in it that send an emergency, on the map or not
 const layers = {a1090:L.layerGroup().addTo(map), uat:L.layerGroup().addTo(map),
   ship:L.layerGroup().addTo(map), fixed:L.layerGroup(), aprs:L.layerGroup().addTo(map), drone:L.layerGroup().addTo(map)};
 const toggles = {t1090:'a1090', tuat:'uat', tship:'ship', tfixed:'fixed', taprs:'aprs', tdrone:'drone'};
@@ -3016,9 +3016,10 @@ function esc(s){return String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt
 const ents = {};
 function symIcon(key, e) { return MAPDRAW.icon(ents[key] = Object.assign(ents[key] || {}, e, {key})); }
 function acIcon(key, a, name) {
-  const ic = symIcon(key, Object.assign(acSymbol(a), {ac:true, hex:a.hex, label:name, lat:a.lat, lon:a.lon, sq:a.squawk, vr:a.vr, speed:a.gs, course:a.track,
+  const ic = symIcon(key, Object.assign(acSymbol(a), {ac:true, hex:a.hex, label:name, lat:a.lat, lon:a.lon, sq:a.squawk, em:EM_SENT.has(a.emergency) ? a.emergency : '', vr:a.vr, speed:a.gs, course:a.track,
     alt:a.alt === 'ground' ? 0 : typeof a.alt === 'number' ? Math.round(a.alt) : null, gnd:a.alt === 'ground'}));
-  if (EMERG[a.squawk]) ic.options.html = ic.options.html.replace('>' + a.squawk + '</span>', '>' + a.squawk + ' ' + EMERG[a.squawk] + '</span>');
+  const t = emText(a);         // say what it means, instead of CommsUnit's code or EMERG
+  if (t) ic.options.html = ic.options.html.replace(/(<span class="band sq"[^>]*>)[^<]*/, (_, tag) => tag + t);
   return ic;
 }
 function shipIcon(key, s) {
@@ -3046,17 +3047,24 @@ function icon(shape, color, rot, label, lblClass) {
 }
 // The three squawk codes that mean trouble.
 const EMERG = {'7500':'Hijacking', '7600':'Radio failure', '7700':'Emergency'};
+// An aircraft can also send an emergency without squawking one of them. Anything else in the field, such as none or reserved, isn't one.
+const EM_SENT = new Map([['general','Emergency'], ['unlawful','Hijacking'], ['nordo','Radio failure'],
+  ['lifeguard','Medical emergency'], ['minfuel','Minimum fuel'], ['downed','Downed aircraft']]);
+// What to call an aircraft's emergency, or '' if it has none. An emergency squawk decides.
+const emText = a => EMERG[a.squawk] ? a.squawk + ' ' + EMERG[a.squawk] : EM_SENT.get(a.emergency) || '';
 function emIcon(a, name) {
   const svg = `<svg width="36" height="36" viewBox="0 0 24 24" style="transform:rotate(${a.track||0}deg)">${PLANE('#ff5a4d')}</svg>`;
-  return L.divIcon({className:'ico', html:`<div style="position:relative"><span class="emring"></span>${svg}<span class="lbl emlbl">${esc(name)} · ${esc(a.squawk)} ${EMERG[a.squawk]}</span></div>`,
+  return L.divIcon({className:'ico', html:`<div style="position:relative"><span class="emring"></span>${svg}<span class="lbl emlbl">${esc(name)} · ${emText(a)}</span></div>`,
     iconSize:[36,36], iconAnchor:[18,18], popupAnchor:[0,-16]});
 }
-// The banner: one line for each aircraft, even if both receivers hear it. Like the map, it leaves out
-// a layer that's turned off. Rewritten only when it changes.
+// The banner: one line for each aircraft, even if both receivers hear it (an emergency squawk on either
+// decides). Like the map, it leaves out a layer that's turned off. Rewritten only when it changes.
 let emHtml = '';
 function banner() {
-  const seen = new Set(), one = em.filter(e => map.hasLayer(e.layer) && !seen.has(e.a.hex) && seen.add(e.a.hex));
-  const html = one.slice(0, 3).map(e => `<div><b>${esc(e.a.squawk)} ${EMERG[e.a.squawk]}</b><span>${esc(e.name)}</span><button type="button" data-em="${esc(e.key)}">Show on map</button></div>`).join('')
+  const by = new Map();
+  for (const e of em) if (map.hasLayer(e.layer) && (!by.has(e.a.hex) || EMERG[e.a.squawk] && !EMERG[by.get(e.a.hex).a.squawk])) by.set(e.a.hex, e);
+  const one = [...by.values()];
+  const html = one.slice(0, 3).map(e => `<div><b>${emText(e.a)}</b><span>${esc(e.name)}</span><button type="button" data-em="${esc(e.key)}">Show on map</button></div>`).join('')
     + (one.length > 3 ? `<div>and ${one.length - 3} more</div>` : '');
   if (html === emHtml) return;
   document.getElementById('emerg').innerHTML = emHtml = html; map.invalidateSize();
@@ -3069,7 +3077,7 @@ const fmt = (v, u) => v === null || v === undefined ? '-' : (typeof v === 'numbe
 function acPopup(a) {
   const tag = a.src === 'UAT' ? '<span class="tag" style="background:var(--uat)">UAT</span>' : '<span class="tag" style="background:var(--adsb)">1090</span>';
   return `<div class="pt">${esc(a.flight || a.hex.toUpperCase())}${tag}</div>
-   <div class="pd">ICAO ${esc(a.hex.toUpperCase())}${a.squawk?' · squawk '+esc(a.squawk):''}${EMERG[a.squawk]?` <span class="emtxt">${EMERG[a.squawk]}</span>`:''}</div>
+   <div class="pd">ICAO ${esc(a.hex.toUpperCase())}${emText(a) && !EMERG[a.squawk] ? ` · <span class="emtxt">${emText(a)}</span>` : (a.squawk?' · squawk '+esc(a.squawk):'') + (EMERG[a.squawk]?` <span class="emtxt">${EMERG[a.squawk]}</span>`:'')}</div>
    ${a.t ? 'Type '+esc(a.t)+'<br>' : ''}Altitude ${a.alt==='ground'?'on ground':fmt(a.alt,' ft')}<br>Speed ${fmt(a.gs,' kt')} · Track ${fmt(a.track,'°')}<br>
    <a href="https://globe.adsbexchange.com/?icao=${esc(a.hex.replace('~',''))}" target="_blank" rel="noopener">ADS-B Exchange</a> ·
    <a href="https://www.flightaware.com/live/modes/${esc(a.hex.replace('~',''))}/redirect" target="_blank" rel="noopener">FlightAware</a>`;
@@ -3132,7 +3140,7 @@ function render(j) {
     const uat = a.src === 'UAT';
     uat ? nuat++ : n1090++;
     const name = a.flight || a.hex.toUpperCase(), label = name + (uat ? ' UAT' : ''), key = 'a' + a.src + a.hex, layer = uat ? layers.uat : layers.a1090;
-    if (EMERG[a.squawk]) {
+    if (emText(a)) {
       em.push({a, name, key, layer});
       upsert(key, layer, [a.lat, a.lon], SYM ? acIcon(key, a, name) : emIcon(a, name), acPopup(a)); markers[key].setZIndexOffset(10000);
       continue;

@@ -170,7 +170,7 @@ If the same radio keeps dropping, or several drop together, the usual cause is p
 Open `http://PI/`, or tap **Map** in the bar. One map shows everything your Pi hears, updated every 2 seconds:
 
 - **Aircraft** are drawn by type, such as airliners, light aircraft and helicopters, in their airline's color. **UAT** in the label means it was heard on 978 MHz.
-- **Large red aircraft with a ring:** aircraft sending an emergency code: 7500 (hijacking), 7600 (radio failure) or 7700 (emergency). A red banner names them too. **They show only while their layer is on.** With **Aircraft 1090** or **Aircraft UAT 978** unticked, the map gives no warning of an emergency heard only on that receiver. With both unticked, it gives no warning of any aircraft emergency.
+- **Large red aircraft with a ring:** aircraft squawking 7500 (hijacking), 7600 (radio failure) or 7700 (emergency), or sending an emergency without one of those codes: emergency, hijacking, radio failure, medical emergency, minimum fuel or downed aircraft. A red banner names them too. An aircraft goes back to normal as soon as it stops sending the emergency. **They show only while their layer is on.** With **Aircraft 1090** or **Aircraft UAT 978** unticked, the map gives no warning of an emergency heard only on that receiver. With both unticked, it gives no warning of any aircraft emergency.
 - **Ships** are drawn by kind and turn to their heading.
 - **Buoys** have their own shape, color and flashing light. They and AIS base stations (purple diamonds) are off by default.
 - **APRS stations** and **purple drones,** if you've added those receivers.

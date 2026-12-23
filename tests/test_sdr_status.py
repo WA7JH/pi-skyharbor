@@ -266,6 +266,16 @@ class AircraftList(unittest.TestCase):
         with mock.patch.object(s, "DONGLES", [{"serial": "1", "aircraft_json": "x"}]), mock.patch.object(s, "_load_json", return_value=ac):
             self.assertEqual([a["squawk"] for a in s.map_aircraft()], ["7700", None])
 
+    def test_emergency(self):
+        """Passed on as the decoder gives it, from both receivers. The page decides which values count."""
+        files = {"1090": {"aircraft": [{"hex": "a1b2c3", "lat": 47.6, "lon": -122.6, "squawk": "1200", "emergency": "lifeguard"},
+                                       {"hex": "a1b2c4", "lat": 47.6, "lon": -122.6, "emergency": "none"}]},
+                 "978": {"aircraft": [{"hex": "a1b2c3", "lat": 47.6, "lon": -122.6, "emergency": "minfuel"}, {"hex": "a1b2c5", "lat": 47.6, "lon": -122.6}]}}
+        dongles = [{"serial": "1", "band": "1090 MHz", "aircraft_json": "1090"}, {"serial": "2", "band": "978 MHz", "service": "dump978-fa", "aircraft_json": "978"}]
+        with mock.patch.object(s, "DONGLES", dongles), mock.patch.object(s, "_load_json", side_effect=files.get):
+            self.assertEqual([(a["src"], a["squawk"], a["emergency"]) for a in s.map_aircraft()],
+                             [("1090", "1200", "lifeguard"), ("1090", None, "none"), ("UAT", None, "minfuel"), ("UAT", None, None)])
+
 
 class Symbols(unittest.TestCase):
     ROOT = os.path.dirname(os.path.abspath(s.__file__))
