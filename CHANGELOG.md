@@ -2,6 +2,16 @@
 
 All notable changes to Pi SkyHarbor Feeder (formerly pi-sdr-feeder). Newest first.
 
+## 2.8.0 — 2026-12-22
+
+- **New on the Status page: USB ports (Pi 4 Model B).** A picture of the Pi's four USB sockets shows what's plugged into each one, and each has a **Turn off** and **Turn on** button. Use it to shut out a stick that's failing when the Pi is hard to reach.
+- **It asks first** when turning a port off would stop aircraft, ships or another device. Turning a port back on restarts its decoder.
+- **A port you turn off stays off** after a reboot or a USB power cycle, and the watchdog doesn't treat its radio as dropped.
+- **Off means disconnected, not unpowered.** A Pi 4 can only cut power to all four ports together, so a shorted stick can still affect the others.
+- **A stick that's plugged in but doesn't answer** now shows as "Something that doesn't answer" instead of an empty port. The watchdog checks once a minute.
+- A port with a USB drive or a network adapter on it can't be turned off.
+- Tested with a simulated Pi 4 only, not a real one yet. Other Pi models don't show the section.
+
 ## 2.7.0 — 2026-12-22
 
 - **The map now shows emergencies sent without an emergency squawk.** An aircraft can report an emergency, hijacking, radio failure, medical emergency, minimum fuel or a downed aircraft without squawking 7500, 7600 or 7700. It now gets the same large red symbol, ring and banner, on 1090 and UAT.

@@ -115,7 +115,18 @@ Tap **Status** in the bar, or open `http://PI:8095/status`. Bookmark it on your 
 
 **How far you hear.** The 1090, 978 and AIS cards show the farthest aircraft or ship now, in the last hour and today, with its direction. Compare the numbers before and after you move an antenna, at a similar time of day. Only what your own antenna hears counts, and distances are in nautical miles from your station's location.
 
-**Restart buttons.** Each radio card and each network has a **Restart** button for its program (dump1090-fa, dump978-fa, AIS-catcher, fr24feed, piaware or the ADS-B Exchange feeder). It asks first, and each one can be restarted once every 30 seconds. The page can't do anything else: a small service on the Pi restarts only those programs. Anyone on your home network who can open the page can press them, so don't open port 8095 to the internet. If you installed before version 1.9.0, set the Restart and Update buttons up once with `sudo python3 /opt/sdr-status/sdr_status.py --setup` and then `sudo systemctl restart sdr-status`.
+**Restart buttons.** Each radio card and each network has a **Restart** button for its program (dump1090-fa, dump978-fa, AIS-catcher, fr24feed, piaware or the ADS-B Exchange feeder). It asks first, and each one can be restarted once every 30 seconds. A small service on the Pi restarts only those programs. Anyone on your home network who can open the page can press them, so don't open port 8095 to the internet. If you installed before version 1.9.0, set the Restart and Update buttons up once with `sudo python3 /opt/sdr-status/sdr_status.py --setup` and then `sudo systemctl restart sdr-status`.
+
+### USB ports: turning one off
+
+On a **Pi 4 Model B**, the Status page has a picture of the four USB sockets with what's plugged into each. **Turn off** disconnects that one port, so you can shut out a failing stick without going up on the roof. **Turn on** reconnects it and restarts its decoder.
+
+- **Off means disconnected, not unpowered.** The Pi 4 has one power switch for all four sockets, so the stick may still draw power, and a shorted one can still affect the others.
+- A port you turn off stays off after a reboot, and the watchdog leaves it alone. Turn it back on before you run the installer again or use Radio setup for that stick.
+- Turning off a port with a **hub** on it disconnects everything on the hub. The hub's own ports aren't shown separately.
+- A port with a USB drive or a network adapter on it can't be turned off.
+- Like the Restart buttons, anyone on your home network who can open the page can press these.
+- Other Pi models have different sockets, so they don't show this section.
 
 ### Radio setup: replacing or adding a dongle
 

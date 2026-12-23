@@ -17,7 +17,7 @@
 # =============================================================================
 set -u
 
-SKYHARBOR_VERSION=2.7.0
+SKYHARBOR_VERSION=2.8.0
 
 LOG=/var/log/pi-sdr-feeder.log
 STATE=/etc/pi-sdr-feeder.conf

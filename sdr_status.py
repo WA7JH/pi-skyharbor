@@ -35,7 +35,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = 8095
-VERSION = "2.7.0"
+VERSION = "2.8.0"
 
 # One entry per dongle, matched by the serial number written to its EEPROM.
 # The installer writes /opt/sdr-status/dongles.json; these are the defaults.
@@ -511,6 +511,7 @@ def aircraft_counts(path):
 def status():
     now = time.time()
     usb = usb_dongles()
+    off = off_serials()
     cards = []
     for d in DONGLES:
         s = d["serial"]
@@ -526,7 +527,9 @@ def status():
         u = usb.get(s)
         svc = service_state(d["service"])
         age = round(now - last) if last else None
-        if not u:
+        if not u and s in off:
+            state, label = "amber", "USB PORT TURNED OFF"
+        elif not u:
             state, label = "red", "UNPLUGGED"
         elif svc != "active":
             state, label = "amber", "PLUGGED IN - service " + svc
@@ -537,7 +540,7 @@ def status():
         card = {"name": d["name"], "band": d["band"], "serial": s,
                 "state": state, "label": label, "service": d["service"],
                 "service_state": svc, "usb_port": u["usb_port"] if u else None,
-                "per_min": per_min, "per_10s": per_10s, "last_age": age}
+                "per_min": per_min, "per_10s": per_10s, "last_age": age, "port_off": not u and s in off}
         if is_uat(d):
             card["uplinks_per_min"], card["downlinks_per_min"] = up_min, down_min
         if d["service"] == APRS_SERVICE:
@@ -1147,7 +1150,7 @@ window.shBar = function(j) {
   const m = document.getElementById('meta'); if (m) m.textContent = j.host + ' · ' + j.time;
   const ub = document.getElementById('updb'); ub.hidden = !j.update; if (j.update) ub.textContent = 'Update ' + j.update;
   document.getElementById('chips').innerHTML = j.dongles.map(d =>
-    `<a class="chip ${esc(d.state)}" href="/status#r-${esc(d.serial)}" title="${esc(d.name + ' · ' + d.band + ': ' + d.label)}"><i></i>${esc(SHORT[d.service] || d.name)}<span>${d.state === 'red' ? 'unplugged' : d.state === 'amber' ? 'quiet' : rate(d.per_min)}</span></a>`).join('')
+    `<a class="chip ${esc(d.state)}" href="/status#r-${esc(d.serial)}" title="${esc(d.name + ' · ' + d.band + ': ' + d.label)}"><i></i>${esc(SHORT[d.service] || d.name)}<span>${d.port_off ? 'off' : d.state === 'red' ? 'unplugged' : d.state === 'amber' ? 'quiet' : rate(d.per_min)}</span></a>`).join('')
     + (j.drones ? `<a class="chip ${esc(j.drones.state)}" href="/status#r-drones" title="${esc('Drones: ' + j.drones.label)}"><i></i>DRONE<span>${j.drones.state === 'red' ? 'unplugged' : j.drones.state === 'amber' ? 'not ready' : j.drones.count + ' heard'}</span></a>` : '');
 };
 async function poll() {
@@ -1271,13 +1274,22 @@ def restart_helper():
             continue                     # handled last, below
         m = LABEL_RE.match(n)
         drone = DRONE_RE.match(n)
-        if m or drone or n == NUMBER_REQUEST:
+        port = PORT_RE.match(n)
+        if m or drone or port or n == NUMBER_REQUEST:
             held = held or radio_lock(wait=True)     # keep the watchdog away while writing
         if m:
             try:
                 label_dongle(*m.groups())
             except Exception as e:
                 print("label failed: %r" % e)
+            continue
+        if port:
+            try:
+                ok, message = switch_port(int(port.group(1)), port.group(2) == "on")
+            except Exception as e:
+                ok, message = False, "Couldn't switch the port (%s)." % e.__class__.__name__
+            print("port:", message)
+            write_radio_result({"port": int(port.group(1)), "ok": ok, "message": message}, PORT_RESULT)
             continue
         if drone:
             try:
@@ -1438,6 +1450,298 @@ def wd_alert(c, title, text, urgent=False):
         urllib.request.urlopen(req, timeout=10).close()
     except (OSError, ValueError) as e:
         print("ntfy alert not sent: %r" % e)
+
+
+# ---------------------------------------------------------------- USB ports ----
+# The USB ports section of the Status page: what's in each of a Pi 4's sockets, with a
+# button to turn one off. The page only leaves a request; the root helper acts on it.
+# "Off" disconnects the port in Linux, so the Pi ignores whatever is plugged in. It can't
+# cut one port's power: all four sockets share one power switch. Linux forgets it at a
+# reboot, so PORTS_OFF_FILE remembers it, and skyharbor-ports.service and the watchdog
+# turn the port off again.
+PORTS_OFF_FILE = os.path.join(WATCHDOG_DIR, "ports-off.json")     # written by root only
+PORT_RE = re.compile(r"skyharbor-port\.([1-4])\.(on|off)\Z")
+PORT_RESULT = "port-result.json"
+USB_DEVICES = "/sys/bus/usb/devices"
+PORT_WHERE = {1: "Blue, top", 2: "Blue, bottom", 3: "Black, top", 4: "Black, bottom"}
+PORT_STOPS = {"dump1090-fa": "Airplanes", "dump978-fa": "UAT aircraft and ground stations",
+              "ais-catcher": "Ships", APRS_SERVICE: "APRS stations"}
+_port = {"requested": 0.0}
+
+
+def ports_supported():
+    """Only the Pi 4 Model B: other models have other sockets, numbered another way."""
+    hub = os.path.join(USB_DEVICES, "1-1")
+    return "Pi 4 Model B" in _model() and (read(hub + "/idVendor"), read(hub + "/idProduct")) == ("2109", "3431")
+
+
+def port_switches(n):
+    """The files that turn a socket off: its USB 2 side, then (blue sockets) its USB 3 side."""
+    paths = [os.path.join(USB_DEVICES, "1-1:1.0/1-1-port%d/disable" % n)]
+    if n in (1, 2):
+        paths.append(os.path.join(USB_DEVICES, "2-0:1.0/usb2-port%d/disable" % n))
+    return [p for p in paths if os.path.exists(p)]
+
+
+def port_of(usb_port):
+    """The socket (1-4) that a USB device such as 1-1.2 or 1-1.3.4 is on, or None."""
+    m = re.match(r"(?:1-1\.|2-)([1-4])(?:\.|\Z)", usb_port or "")
+    return int(m.group(1)) if m else None
+
+
+def port_devices(n):
+    """USB devices on a socket, the one plugged straight into it first."""
+    names = [os.path.basename(d) for d in glob.glob(USB_DEVICES + "/*") if ":" not in d]
+    return sorted((x for x in names if port_of(x) == n), key=lambda x: (x.count("."), x))
+
+
+def port_protected(n):
+    """Why this socket must stay on (a drive or the network is on it), or ""."""
+    def on_port(path):
+        return any(port_of(part) == n for part in os.path.realpath(path).split("/"))
+    if any(on_port(b) for b in glob.glob("/sys/block/*")):
+        return "A USB drive is on this port, so it stays on."
+    if any(on_port(i) for i in glob.glob("/sys/class/net/*")):
+        return "A network adapter is on this port, so it stays on."
+    return ""
+
+
+def load_ports_off():
+    """{port: {"since", "name", "pic", "serials"}} for the ports turned off from the page."""
+    data = _load_json(PORTS_OFF_FILE)
+    if not isinstance(data, dict):
+        return {}
+    return {int(k): v for k, v in data.items() if k in ("1", "2", "3", "4") and isinstance(v, dict)}
+
+
+def save_ports_off(off):
+    os.makedirs(WATCHDOG_DIR, exist_ok=True)
+    os.chmod(WATCHDOG_DIR, 0o755)
+    with open(PORTS_OFF_FILE + ".new", "w") as f:
+        json.dump({str(k): v for k, v in off.items()}, f)
+    os.chmod(PORTS_OFF_FILE + ".new", 0o644)
+    os.replace(PORTS_OFF_FILE + ".new", PORTS_OFF_FILE)
+
+
+def off_serials():
+    return {s for p in load_ports_off().values() for s in p.get("serials", [])}
+
+
+def _write_switch(path, value):
+    with open(path, "w") as f:
+        f.write(value)
+
+
+def port_set(n, on):
+    """As root: connect or disconnect a socket. Returns True if every side took it."""
+    want, ok = "0" if on else "1", True
+    paths = port_switches(n)
+    for p in paths:
+        try:
+            if read(p) != want:
+                _write_switch(p, want)
+            ok = ok and read(p) == want
+        except OSError:
+            ok = False
+    return bool(paths) and ok
+
+
+def apply_ports_off():
+    """As root: turn off again the ports that were off (after a reboot or a USB power cycle)."""
+    off = load_ports_off()
+    if not off or not ports_supported():
+        return
+    for n in sorted(off):
+        why = port_protected(n)
+        if why:
+            print("port %d left on: %s" % (n, why))
+        elif not port_set(n, False):
+            print("port %d couldn't be turned off" % n)
+
+
+class _CtrlTransfer(ctypes.Structure):
+    _fields_ = [("bRequestType", ctypes.c_uint8), ("bRequest", ctypes.c_uint8), ("wValue", ctypes.c_uint16),
+                ("wIndex", ctypes.c_uint16), ("wLength", ctypes.c_uint16), ("timeout", ctypes.c_uint32),
+                ("data", ctypes.c_void_p)]
+
+
+def ports_connected():
+    """As root: sockets where the hub feels something plugged in, even if it never answers.
+    Asks only the hub (a standard "get port status"), never the radios."""
+    hub = os.path.join(USB_DEVICES, "1-1")
+    found = set()
+    try:
+        fd = os.open("/dev/bus/usb/%03d/%03d" % (int(read(hub + "/busnum")), int(read(hub + "/devnum"))), os.O_RDWR)
+    except (OSError, ValueError):
+        return found
+    try:
+        code = (3 << 30) | (ctypes.sizeof(_CtrlTransfer) << 16) | (ord("U") << 8)      # USBDEVFS_CONTROL
+        for n in PORT_WHERE:
+            buf = ctypes.create_string_buffer(4)
+            fcntl.ioctl(fd, code, _CtrlTransfer(0xA3, 0, 0, n, 4, 1000, ctypes.addressof(buf)))
+            if buf.raw[0] & 1:
+                found.add(n)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+    return found
+
+
+def _job_for(serial):
+    return next((d for d in DONGLES if d["serial"] == serial), None)
+
+
+def describe_port(n, radios, connected=()):
+    """What's on a socket: name, short name for the picture, serial, kind and what stops without it."""
+    devs = port_devices(n)
+    if not devs:
+        if n in connected:
+            return {"name": "Something that doesn't answer", "pic": "Unknown", "serial": "", "kind": "bad", "warn": "",
+                    "text": "Plugged in, but the Pi can't identify it", "serials": []}
+        return {"name": "Nothing found", "pic": "Empty", "serial": "", "kind": "empty", "warn": "",
+                "text": "No device detected", "serials": []}
+    first, path = devs[0], os.path.join(USB_DEVICES, devs[0])
+    here = [radios[x] for x in devs if x in radios]
+    out = {"serial": "", "kind": "other", "text": "Connected", "serials": [u["eff"] for u in here if u["eff"]]}
+    jobs = [j for j in (_job_for(s) for s in out["serials"]) if j]
+    stops = [PORT_STOPS.get(j.get("service"), j["name"]) for j in jobs]
+    if read(path + "/bDeviceClass") == "09":
+        names = [j["name"] for j in jobs]
+        extra = sum(1 for x in devs[1:] if read(os.path.join(USB_DEVICES, x, "bDeviceClass")) != "09") - len(names)
+        if extra > 0:
+            names.append("%d other device%s" % (extra, "" if extra == 1 else "s"))
+        out.update(name="USB hub", pic="Hub", text=", ".join(names) or "Nothing on it",
+                   warn="Everything on this hub will disconnect%s until you turn this port back on."
+                        % (" (%s)" % ", ".join(names) if names else ""))
+    elif first in radios:
+        out["serial"] = radios[first]["eff"]
+        if jobs:
+            out.update(name="%s · %s" % (jobs[0]["name"], jobs[0].get("band", "")), pic=jobs[0]["name"],
+                       warn="%s will stop until you turn this port back on." % stops[0])
+        else:
+            out.update(name="Radio without a job", pic="Radio", text="Set it up in Radio setup", warn="")
+    elif (read(path + "/idVendor"), read(path + "/idProduct")) == ESP32_USB:
+        drone = drones_installed()
+        out.update(name="Drone receiver" if drone else "ESP32-S3 board", pic="Drones" if drone else "ESP32",
+                   warn="Drones will stop until you turn this port back on." if drone
+                        else "This board will disconnect until you turn this port back on.")
+    else:
+        name = read(path + "/product")[:40] or "USB device"
+        out.update(name=name, pic="Device", warn="%s will disconnect until you turn this port back on." % name)
+    return out
+
+
+def ports_data():
+    """For the status page (runs unprivileged)."""
+    if not ports_supported():
+        return {"show": False}
+    off, radios = load_ports_off(), {u["usb_port"]: u for u in usb_list()}
+    connected = (_load_json(WATCHDOG_STATUS) or {}).get("connected", [])
+    cards = {c["serial"]: c for c in status()["dongles"]}
+    result = _load_json(os.path.join(RUN_DIR, PORT_RESULT))
+    if not isinstance(result, dict) or time.time() - result.get("time", 0) > 60:
+        result = None
+    ports = []
+    for n, where in PORT_WHERE.items():
+        d = describe_port(n, radios, connected)
+        saved = off.get(n)
+        if saved and not port_devices(n):
+            d.update(name=saved.get("name") or "Nothing found", pic=saved.get("pic") or "Empty",
+                     serial=(saved.get("serials") or [""])[0], text="Off: turned off from this page")
+        elif saved:
+            d["text"] = port_protected(n) or "Being turned off"
+        elif d["kind"] == "other" and d["serial"] in cards:
+            c = cards[d["serial"]]
+            d["kind"] = "ok" if c["state"] == "green" else "bad"
+            d["text"] = {"green": "Receiving", "red": "Waiting for a replug"}.get(
+                c["state"], "No signal" if c["service_state"] == "active" else "Its decoder isn't running")
+        locked = "" if saved else port_protected(n)
+        ports.append({"n": n, "where": where, "name": d["name"], "pic": d["pic"], "serial": d["serial"],
+                      "kind": d["kind"], "text": d["text"], "warn": d.get("warn", ""), "on": not saved, "locked": locked})
+    return {"show": True, "ports": ports, "can": restart_ready() and all(port_switches(n) for n in PORT_WHERE),
+            "busy": _port_busy(result), "result": result}
+
+
+def _port_busy(result):
+    asked = _port["requested"]
+    return time.time() - asked < 60 and not (result and result.get("time", 0) >= asked)
+
+
+def request_port(n, on):
+    """Returns (http status, message)."""
+    if n not in PORT_WHERE or isinstance(n, bool):
+        return 400, "Unknown port"
+    if not ports_supported() or not port_switches(n):
+        return 503, "This Pi can't turn single ports off"
+    if not restart_ready():
+        return 503, "The port buttons aren't set up on this Pi yet"
+    if not on and port_protected(n):
+        return 409, port_protected(n)
+    with lock:
+        result = _load_json(os.path.join(RUN_DIR, PORT_RESULT))
+        if _port_busy(result if isinstance(result, dict) else None):
+            return 429, "Still switching a port; try again in a moment"
+        before, _port["requested"] = _port["requested"], time.time()
+    try:
+        open(os.path.join(RESTART_DIR, "skyharbor-port.%d.%s" % (n, "on" if on else "off")), "w").close()
+    except OSError:
+        _port["requested"] = before
+        return 503, "Couldn't pass the request on"
+    return 200, "Turning port %d %s..." % (n, "on" if on else "off")
+
+
+def switch_port(n, on):
+    """Root helper: turn a socket on or off and remember it. Returns (ok, message)."""
+    if not ports_supported() or not port_switches(n):
+        return False, "This Pi can't turn single ports off."
+    off = load_ports_off()
+    if not on:
+        why = port_protected(n)
+        if why:
+            return False, why
+        if n in off:
+            return port_set(n, False), "Port %d is off." % n
+        d = describe_port(n, {u["usb_port"]: u for u in usb_list()}, ports_connected())
+        serials = set(d["serials"])
+        # A radio that dropped off this port earlier is expected to be missing too.
+        here = {u["eff"] for u in usb_list()}
+        for s, last in ((_load_json(WATCHDOG_STATE) or {}).get("ports") or {}).items():
+            if port_of(last) == n and s not in here:
+                serials.add(s)
+        # Remember it first, so the watchdog never takes this for a dropped radio.
+        off[n] = {"since": time.time(), "name": d["name"], "pic": d["pic"], "serials": sorted(serials)}
+        save_ports_off(off)
+        if not port_set(n, False):
+            del off[n]
+            save_ports_off(off)
+            port_set(n, True)
+            return False, "Port %d couldn't be turned off." % n
+        wd_log("PORT OFF", "Port %d (%s) turned off from the Status page" % (n, d["name"]), pi_health())
+        return True, "Port %d is off." % n
+    was = off.pop(n, None)
+    save_ports_off(off)
+    if not port_set(n, True):
+        if was:
+            off[n] = was
+            save_ports_off(off)
+            port_set(n, False)
+        return False, "Port %d couldn't be turned on." % n
+    for _ in range(10):                              # give it time to connect
+        time.sleep(1)
+        if port_devices(n):
+            time.sleep(2)
+            break
+    restarted = []
+    for u in usb_list():
+        d = _job_for(u["eff"])
+        if port_of(u["usb_port"]) == n and d and d.get("service") and _svc_enabled(d["service"]):
+            if _restart(d["service"]) == "ok":
+                restarted.append(d["name"])
+    wd_log("PORT ON", "Port %d turned on from the Status page" % n, pi_health())
+    if restarted:
+        return True, "Port %d is on, and %s restarted." % (n, " and ".join(restarted))
+    return True, "Port %d is on%s." % (n, "" if port_devices(n) else ", but no device has connected")
 
 
 def _model():
@@ -1613,11 +1917,20 @@ def watchdog():
         """Plugged-in dongles by serial. A new serial counts before the dongle is replugged."""
         return {u["eff"]: u for u in usb_list()}
 
+    try:                                 # first, so a port that's off never counts as a dropped radio
+        apply_ports_off()
+        connected = sorted(ports_connected()) if ports_supported() else []
+    except Exception as e:               # never let the port buttons stop the watchdog
+        print("ports: %r" % e)
+        connected = []
     usb = radios()
+    off = off_serials()
     if enabled:
         for d in DONGLES:
             s = d["serial"]
-            if s in usb:
+            if s in off and s not in usb:
+                st["missing"].pop(s, None)       # its port was turned off on purpose
+            elif s in usb:
                 st["ports"][s] = usb[s]["usb_port"]
                 m = st["missing"].pop(s, None)
                 if m and m.get("alerted"):
@@ -1678,6 +1991,7 @@ def watchdog():
                         wd_alert(c, "can't power-cycle USB", text, urgent=True)
                 else:
                     st["last_cycle"] = now
+                    apply_ports_off()            # the power cycle turned every port on
                     for d in trying:
                         st["missing"][d["serial"]]["cycles"] += 1
                     time.sleep(15)
@@ -1728,6 +2042,8 @@ def watchdog():
                "power_cycle": c.get("POWER_CYCLE", "1") == "1", "uhubctl": bool(shutil.which("uhubctl")),
                "shared_ethernet": shared_ethernet(_model()),
                "missing": sorted(s for s, m in st["missing"].items() if m.get("alerted")),
+               "off": [d.get("name", d["serial"]) for d in DONGLES if d["serial"] in off and d["serial"] not in usb],
+               "connected": connected,
                "cycles": max((m["cycles"] for m in gone if m["gave_up"]), default=0),
                "gave_up": any(m["gave_up"] for m in gone)}
     with open(WATCHDOG_STATUS + ".new", "w") as f:
@@ -1812,6 +2128,19 @@ AccuracySec=5s
 [Install]
 WantedBy=timers.target
 """,
+    # Ports turned off on the Status page: off again after a reboot (does nothing if there are none).
+    "/etc/systemd/system/skyharbor-ports.service": """[Unit]
+Description=Turn off the USB ports that were turned off on SkyHarbor's Status page
+ConditionPathExists=/var/lib/skyharbor-watchdog/ports-off.json
+
+[Service]
+Type=oneshot
+TimeoutStartSec=60
+ExecStart=/usr/bin/python3 /opt/sdr-status/sdr_status.py --apply-ports
+
+[Install]
+WantedBy=multi-user.target
+""",
     # Keep the system log across reboots, so what happened before a reboot can still be read.
     "/etc/systemd/journald.conf.d/skyharbor-persistent.conf": "[Journal]\nStorage=persistent\nSystemMaxUse=200M\n",
     # Hardware watchdog: the Pi reboots itself if it locks up completely (after the next reboot).
@@ -1863,6 +2192,7 @@ def setup():
     os.makedirs(WATCHDOG_DIR, exist_ok=True)
     os.chmod(WATCHDOG_DIR, 0o755)
     subprocess.run(["systemctl", "enable", "--now", "skyharbor-watchdog.timer"], check=False)
+    subprocess.run(["systemctl", "enable", "skyharbor-ports.service"], check=False)
     subprocess.run(["systemctl", "restart", "systemd-journald"], check=False)
     # uhubctl switches USB power; install it in the background so setup doesn't wait on apt.
     if not shutil.which("uhubctl"):
@@ -2351,17 +2681,17 @@ def label_dongle(job_id, port, old_serial):
     write_radio_result(res)
 
 
-def write_radio_result(res):
+def write_radio_result(res, name=RADIO_RESULT):
     res["time"] = time.time()
     # /run/sdr-status belongs to the page's unprivileged user, so never follow a link there.
     try:
         dfd = os.open("/run/sdr-status", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             try:
-                os.unlink(RADIO_RESULT, dir_fd=dfd)
+                os.unlink(name, dir_fd=dfd)
             except FileNotFoundError:
                 pass
-            fd = os.open(RADIO_RESULT, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=dfd)
+            fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=dfd)
             with os.fdopen(fd, "w") as f:
                 json.dump(res, f)
         finally:
@@ -2661,6 +2991,21 @@ font:600 14px system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;cursor:pointe
 .pulse{animation:p 1s ease-out}
 @keyframes p{from{background:#3a4a3a}to{background:transparent}}
 #others{padding:10px 16px 0;color:var(--amber)}
+#ports{margin:0 12px;background:var(--card);border-radius:12px;padding:20px;display:flex;flex-wrap:wrap;align-items:center;gap:12px 28px}
+#ports .pic{flex:1 1 380px;min-width:0;max-width:640px;margin:0 auto}
+#ports svg{display:block;width:100%;height:auto;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+#ports .rows{flex:1 1 420px;min-width:0}
+.port{display:flex;flex-wrap:wrap;align-items:center;gap:10px 16px;padding:14px 0;border-top:1px solid #2c343d}
+.port:first-child{border-top:none}
+.port .n{flex:none;width:40px;height:40px;border-radius:8px;border:3px solid;display:flex;align-items:center;justify-content:center;font-size:19px;font-weight:700}
+.port .what{flex:1 1 170px;min-width:0;overflow-wrap:anywhere}
+.port .nm{font-size:18px;font-weight:700}
+.port .sub{color:#a3afbb;font-size:14px;margin-top:3px}
+.port .rs{min-height:44px;min-width:104px}
+.port .ask{flex:1 1 100%;display:flex;flex-wrap:wrap;align-items:center;gap:10px;background:var(--bg);border-radius:8px;padding:12px 14px}
+.port .ask span{flex:1 1 200px;font-size:15px}
+.rs.danger{background:#c93a30;border-color:#c93a30;color:#fff}
+#ports .rs:focus-visible{outline:3px solid var(--link);outline-offset:2px}
 .grid{padding:0 12px;display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(260px,1fr))}
 a.tile{display:block;background:var(--card);border-radius:12px;padding:14px 16px;color:var(--txt);
 text-decoration:none;border:2px solid transparent}
@@ -2699,6 +3044,11 @@ __BAR__
 <h2 style="display:flex;justify-content:space-between;align-items:baseline;gap:12px">Radios <a href="/radios" style="text-transform:none;letter-spacing:0;font-size:14px;color:var(--link);text-decoration:none">Radio setup &rsaquo;</a></h2>
 <main id="cards"></main>
 <div id="others"></div>
+<div id="portsec" hidden>
+<h2 id="portsh">USB ports</h2>
+<section id="ports"></section>
+<p class="help" id="porthelp"></p>
+</div>
 <h2 id="watchdog">Watchdog</h2>
 <div class="list" id="wd"></div>
 <h2 id="pagesh">Pages on this Pi</h2>
@@ -2874,7 +3224,60 @@ async function tick(){
 async function tickHome(){
  try{const r=await fetch('/home.json',{cache:'no-store'}); H = await r.json(); renderHome();}catch(e){}
 }
-const WD_DOT = {'DROPPED':' down', 'GAVE UP':' down', 'NOT RESET':' down', 'POWER CYCLE':' amber', 'RESTART':' amber', 'BACK':''};
+let P = null, portAsk = null, portMsg = null, portHtml = '';
+const PORT_AT = {1:'232 52', 2:'232 158', 3:'46 52', 4:'46 158'};
+const PORT_COLOR = {ok:'#4cce78', bad:'#f0b040', empty:'#a3afbb', other:'#7cc4ff'};
+function renderPorts(){
+ const j = P; document.getElementById('portsec').hidden = !j.show; if(!j.show) return;
+ const color = p => p.on ? PORT_COLOR[p.kind] : '#ff8a80';
+ const short = s => s.length > 10 ? s.slice(0, 9) + '…' : s;
+ const pic = `<div class="pic"><svg viewBox="0 0 640 300" role="img" aria-label="The USB and network side of a Raspberry Pi 4. ${esc(j.ports.map(p => 'Port ' + p.n + ', ' + p.where + ': ' + p.name + ', ' + (p.on ? 'on' : 'off')).join('. '))}">
+  <rect x="14" y="262" width="612" height="18" rx="5" fill="#2c8f4e"/><rect x="14" y="272" width="612" height="8" rx="4" fill="#8f9a3a"/>
+  <rect x="34" y="40" width="172" height="226" rx="8" fill="#b9bfc6"/><rect x="220" y="40" width="172" height="226" rx="8" fill="#b9bfc6"/>
+  <rect x="408" y="72" width="204" height="194" rx="8" fill="#b9bfc6"/><path d="M432 100h156v128h-34v20h-88v-20h-34z" fill="#0c0f12"/>
+  <path d="M462 100v22M476 100v22M490 100v22M504 100v22M518 100v22M532 100v22M546 100v22M560 100v22" stroke="#c9a24a" stroke-width="4"/>
+  <rect x="432" y="232" width="28" height="16" fill="#39a85c"/><rect x="560" y="232" width="28" height="16" fill="#d9b430"/>
+  <text x="510" y="180" text-anchor="middle" font-size="20" font-weight="600" fill="#c3ccd5">Network</text>
+  ${j.ports.map(p => `<g transform="translate(${PORT_AT[p.n]})"><rect width="148" height="94" rx="5" fill="#0c0f12" stroke="${color(p)}" stroke-width="5"${p.on ? '' : ' stroke-dasharray="9 6"'}/>
+   <rect x="12" y="9" width="124" height="15" rx="2" fill="${p.n < 3 ? '#2f9be8' : '#4a525b'}"/>
+   <text x="74" y="55" text-anchor="middle" font-size="23" font-weight="700" fill="#fff">${esc(short(p.pic))}</text>
+   <text x="74" y="80" text-anchor="middle" font-size="18" font-weight="600" fill="${color(p)}">${p.n} · ${p.on ? 'On' : 'Off'}</text></g>`).join('')}</svg></div>`;
+ const rows = j.ports.map(p => {
+  const asking = portAsk === p.n && p.on;
+  const btn = !j.can || p.locked || asking ? '' : `<button type="button" class="rs${p.on ? '' : ' primary'}" data-port="${p.n}" data-do="${p.on ? (p.warn ? 'ask' : 'off') : 'on'}" aria-label="Turn ${p.on ? 'off' : 'on'} port ${p.n}, ${esc(p.name)}"${j.busy ? ' disabled' : ''}>Turn ${p.on ? 'off' : 'on'}</button>`;
+  const msg = portMsg && portMsg.port === p.n ? portMsg.text : j.result && j.result.port === p.n ? j.result.message : '';
+  return `<div class="port"><span class="n" style="border-color:${color(p)}">${p.n}</span>
+   <div class="what"><div class="nm">${esc(p.name)}</div><div class="sub">${p.where}${p.serial ? ' · serial ' + esc(p.serial) : ''}</div>
+   <div class="sub" style="color:${color(p)}">${esc(p.text)}</div>${p.locked ? `<div class="sub">${esc(p.locked)}</div>` : ''}${msg ? `<div class="sub" role="status">${esc(msg)}</div>` : ''}</div>${btn}
+   ${asking ? `<div class="ask"><span>${esc(p.warn)}</span><button type="button" class="rs danger" data-port="${p.n}" data-do="off"${j.busy ? ' disabled' : ''}>Turn off port</button><button type="button" class="rs" data-port="${p.n}" data-do="cancel">Cancel</button></div>` : ''}</div>`;
+ }).join('');
+ const html = pic + '<div class="rows">' + rows + '</div>';
+ if(html === portHtml) return;              // leave the buttons alone while nothing has changed
+ portHtml = html;
+ const box = document.getElementById('ports'), had = box.contains(document.activeElement) ? document.activeElement.dataset.port : null;
+ box.innerHTML = html;
+ if(had){ const b = box.querySelector(`button[data-port="${had}"][data-do="cancel"]`) || box.querySelector(`button[data-port="${had}"]:not(:disabled)`); if(b) b.focus({preventScroll:true}); }
+ document.getElementById('porthelp').textContent = j.can
+  ? 'Turning a port off disconnects that device from the Pi. The stick may still get power, because a Pi 4 can only cut power to all four ports together. Ports you turn off stay off after a reboot, and the watchdog leaves them alone.'
+  : 'The Turn off buttons need the one-time setup (sudo python3 /opt/sdr-status/sdr_status.py --setup) and a current Raspberry Pi OS.';
+}
+async function tickPorts(){ try{ P = await (await fetch('/ports.json', {cache:'no-store'})).json(); renderPorts(); }catch(e){} }
+document.addEventListener('click', async e => {
+ const b = e.target.closest('#ports button[data-port]'); if(!b) return;
+ const n = +b.dataset.port, what = b.dataset.do;
+ if(what === 'ask' || what === 'cancel'){ portAsk = what === 'ask' ? n : null; renderPorts(); return; }
+ portAsk = null; portMsg = {port:n, text:'Turning port ' + n + ' ' + what + '...'}; P.busy = true; renderPorts();
+ try{
+  const r = await fetch('/ports', {method:'POST', headers:{'Content-Type':'application/json','X-SkyHarbor':'restart'}, body:JSON.stringify({port:n, on:what === 'on'})});
+  const j = await r.json();
+  portMsg = {port:n, text:j.message};
+  for(let i = 0; r.ok && i < 30; i++){ await new Promise(ok => setTimeout(ok, 1000)); await tickPorts(); if(!P.busy) break; }
+  if(r.ok) portMsg = P.busy ? {port:n, text:'No answer from the Pi yet'} : null;
+ }catch(err){ portMsg = {port:n, text:'Could not reach the Pi'}; }
+ await tickPorts(); tick(); tickWd();
+ setTimeout(() => { if(portMsg && portMsg.port === n){ portMsg = null; renderPorts(); } }, 20000);
+});
+const WD_DOT = {'DROPPED':' down', 'GAVE UP':' down', 'NOT RESET':' down', 'POWER CYCLE':' amber', 'RESTART':' amber', 'PORT OFF':' amber', 'PORT ON':'', 'BACK':''};
 function renderWd(w){
  const el = document.getElementById('wd');
  if(!w.installed){ el.innerHTML = `<div class="item"><span class="dot amber"></span><div class="grow">Not set up yet
@@ -2885,9 +3288,11 @@ function renderWd(w){
  if(w.enabled && !w.uhubctl) bits.push(w.shared_ethernet
   ? 'uhubctl not installed yet, so it leaves the USB sockets alone (resetting them could cut the wired network)'
   : 'uhubctl not installed yet, so it can only reset USB, not switch its power');
+ const offs = w.off || [];
+ if(offs.length) bits.push('leaving ' + offs.join(' and ') + ' alone: USB port turned off');
  if(w.gave_up) bits.push('stopped power-cycling after ' + w.cycles + ' tries: a radio needs a hands-on check');
  let h = `<div class="item"><span class="dot${on ? (w.missing.length ? ' down' : '') : ' amber'}"></span>
-   <div class="grow">${on ? (w.missing.length ? 'A radio is missing' : 'All radios present') : (w.enabled ? 'Not running' : 'Off')}
+   <div class="grow">${on ? (w.missing.length ? 'A radio is missing' : offs.length ? 'All other radios present' : 'All radios present') : (w.enabled ? 'Not running' : 'Off')}
    <div class="sub">${esc(bits.join(' · '))}</div></div></div>`;
  h += w.events.length ? w.events.map(e => `<div class="item"><span class="dot${WD_DOT[e.event] ?? ''}"></span>
    <div class="grow">${esc(e.event)}: ${esc(e.text)}<div class="sub">${esc(e.time)} · ${esc(e.health)}</div></div></div>`).join('')
@@ -2895,7 +3300,7 @@ function renderWd(w){
  el.innerHTML = h;
 }
 async function tickWd(){ try{ renderWd(await (await fetch('/watchdog.json', {cache:'no-store'})).json()); }catch(e){} }
-tick(); setInterval(tick,2000); tickHome(); setInterval(tickHome,10000); tickUpd(); setInterval(tickUpd,15000); tickWd(); setInterval(tickWd,15000);
+tick(); setInterval(tick,2000); tickHome(); setInterval(tickHome,10000); tickUpd(); setInterval(tickUpd,15000); tickWd(); setInterval(tickWd,15000); tickPorts(); setInterval(tickPorts,5000);
 </script></body></html>"""
 
 
@@ -3414,6 +3819,9 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path.split("?")[0] in ("/radios", "/radios/"):
             body = page(RADIOS_PAGE, "status").encode()
             ctype = "text/html; charset=utf-8"
+        elif self.path.split("?")[0] == "/ports.json":
+            body = json.dumps(ports_data()).encode()
+            ctype = "application/json"
         elif self.path.split("?")[0] == "/watchdog.json":
             body = json.dumps(watchdog_info()).encode()
             ctype = "application/json"
@@ -3478,7 +3886,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         route = self.path.split("?")[0]
-        if route not in ("/restart", "/update", "/radio", "/drones"):
+        if route not in ("/restart", "/update", "/radio", "/drones", "/ports"):
             self.send_error(404)
             return
         # Only SkyHarbor's own page can ask: other sites can't send this header without the
@@ -3497,6 +3905,11 @@ class Handler(BaseHTTPRequestHandler):
                 req = {}
             if route == "/restart":
                 code, msg = request_restart(req.get("service"))
+            elif route == "/ports":
+                if isinstance(req.get("port"), int) and isinstance(req.get("on"), bool):
+                    code, msg = request_port(req["port"], req["on"])
+                else:
+                    code, msg = 400, "Unknown request"
             elif route == "/drones":
                 if req.get("action") == "flash":
                     code, msg = request_drone_flash(str(req.get("port")))
@@ -3596,6 +4009,11 @@ if __name__ == "__main__":
         sys.exit(0)
     if "--restart-helper" in sys.argv:
         restart_helper()
+        sys.exit(0)
+    if "--apply-ports" in sys.argv:
+        need_root("--apply-ports")
+        held = radio_lock(wait=True)
+        apply_ports_off()
         sys.exit(0)
     if "--watchdog" in sys.argv:
         watchdog()
