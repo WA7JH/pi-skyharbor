@@ -253,7 +253,7 @@ class Ports(unittest.TestCase):
             self.assertEqual(s.port_of(name), n, name)
 
     def test_off_and_on(self):
-        self.assertEqual(s.switch_port(2, False), (True, "Port 2 is off."))
+        self.assertEqual(s.switch_port(2, False, s.port_id(2)), (True, "Port 2 is off."))
         self.assertEqual([self.switch(n) for n in (1, 2, 3, 4)], ["0", "1", "0", "0"])
         self.assertEqual(self.switch(2, "2-0:1.0/usb2-port%d"), "1")
         self.assertEqual(s.off_serials(), {"A"})
@@ -263,7 +263,7 @@ class Ports(unittest.TestCase):
         self.assertEqual([e for e, _ in self.events], ["PORT OFF", "PORT ON"])
 
     def test_page_data(self):
-        s.switch_port(2, False)
+        s.switch_port(2, False, s.port_id(2))
         ports = {p["n"]: p for p in s.ports_data()["ports"]}
         self.assertEqual((ports[2]["on"], ports[2]["name"], ports[2]["serial"]), (False, "ADS-B · 1090 MHz", "A"))
         self.assertEqual((ports[4]["on"], ports[4]["pic"]), (True, "AIS"))
@@ -287,15 +287,22 @@ class Ports(unittest.TestCase):
         d = s.describe_port(3, {u["usb_port"]: u for u in self.radios()})
         self.assertEqual((d["pic"], d["text"], d["serials"]), ("Hub", "ADS-B, 1 other device", ["A"]))
 
-    def test_watchdog_leaves_an_off_port_alone_and_turns_it_off_again(self):
-        s.switch_port(2, False)
-        s._write_switch(os.path.join(self.usb, "1-1:1.0/1-1-port2/disable"), "0")      # as after a reboot
+    def unplug(self, n):
+        shutil.rmtree(os.path.join(self.usb, "1-1.%d" % n))
+        self.plugged.pop(n, None)
+
+    def run_watchdog(self, times, **conf):
         with mock.patch.object(s, "radio_lock", lambda wait: True), mock.patch.object(s.os, "geteuid", return_value=0), \
-                mock.patch.object(s, "wd_conf", lambda: dict(s.WATCHDOG_DEFAULTS)), \
+                mock.patch.object(s, "wd_conf", lambda: dict(s.WATCHDOG_DEFAULTS, **conf)), \
                 mock.patch.object(s, "_svc_state", lambda u: "active"), mock.patch.object(s, "_page_cards", dict), \
                 mock.patch.object(s, "usb_power_cycle", side_effect=AssertionError("no power cycle expected")):
-            for _ in range(5):
+            for _ in range(times):
                 s.watchdog()
+
+    def test_watchdog_leaves_an_off_port_alone_and_turns_it_off_again(self):
+        s.switch_port(2, False, s.port_id(2))
+        s._write_switch(os.path.join(self.usb, "1-1:1.0/1-1-port2/disable"), "0")      # as after a reboot
+        self.run_watchdog(5)
         self.assertEqual(self.switch(2), "1")
         with open(s.WATCHDOG_STATUS) as f:
             info = json.load(f)
@@ -307,18 +314,107 @@ class Ports(unittest.TestCase):
             json.dump({"ports": {"A": "1-1.1", "B": "1-1.4"}}, f)
         shutil.rmtree(os.path.join(self.usb, "1-1.2"))
         self.plugged.pop(2)
-        s.switch_port(1, False)
+        s.switch_port(1, False, s.port_id(1))
         self.assertEqual(s.off_serials(), {"A"})
+
+    def test_a_radio_moved_off_an_off_port_is_watched_again(self):
+        s.switch_port(2, False, s.port_id(2))
+        self.run_watchdog(3)
+        self.assertEqual(s.off_serials(), {"A"})              # not seen anywhere: still belongs to port 2
+        self.plugged = {4: "B", 3: "A"}
+        self.radio(3, "A")
+        self.run_watchdog(1)
+        self.assertEqual((s.off_serials(), self.switch(2)), (set(), "1"))      # port 2 itself stays off
+        self.unplug(3)
+        alerts = []
+        with mock.patch.object(s, "wd_alert", lambda c, title, *a, **k: alerts.append(title)), \
+                mock.patch.object(s, "pi_health", lambda: {"throttled": "0x0", "temp_c": 40}):
+            self.run_watchdog(5, POWER_CYCLE="0")
+        self.assertIn(("DROPPED", "ADS-B 1090 MHz (A) is gone from USB (last seen on 1-1.3)"), self.events)
+        self.assertEqual(alerts, ["ADS-B radio dropped"])
+        with open(s.WATCHDOG_STATUS) as f:
+            info = json.load(f)
+        self.assertEqual((info["missing"], info["off"]), (["A"], []))
+
+    def test_a_missing_radio_whose_place_is_taken_is_not_marked_off(self):
+        with open(s.WATCHDOG_STATE, "w") as f:
+            json.dump({"ports": {"A": "1-1.2", "B": "1-1.4"}}, f)
+        self.unplug(2)
+        self.device("1-1.2", idVendor="9", idProduct="9", bDeviceClass="00")
+        self.assertTrue(s.switch_port(2, False, s.port_id(2))[0])
+        self.assertEqual((self.switch(2), s.off_serials()), ("1", set()))
+
+    def test_a_place_taken_on_the_usb_3_side_or_behind_a_hub(self):
+        self.device("2-1", idVendor="9", idProduct="9", bDeviceClass="00")
+        self.device("1-1.3", idVendor="1", idProduct="2", bDeviceClass="09")
+        self.device("1-1.3.1", idVendor="9", idProduct="9", bDeviceClass="00")
+        for path, taken in {"1-1.1": True, "2-1": True, "1-1.3.1": True, "1-1.3.2": False, "1-1.2": True}.items():
+            self.assertEqual(s.spot_taken(path), taken, path)
+
+    def test_a_device_the_page_did_not_show_is_not_turned_off(self):
+        shown = s.port_id(2)
+        self.assertEqual({p["n"]: p["id"] for p in s.ports_data()["ports"]}[2], shown)
+
+        def refused(page):
+            self.assertEqual(s.request_port(2, False, page)[0], 409)
+            self.assertFalse(s.switch_port(2, False, page)[0])
+            self.assertEqual((self.switch(2), s.load_ports_off(), s._port["requested"]), ("0", {}, 0.0))
+        refused("")                                           # the page showed an empty port, or didn't say
+        for change in ({"serial": "C"}, {"idProduct": "2832"}, {"idVendor": "1234"}):
+            self.device("1-1.2", **change)
+            refused(shown)
+            self.radio(2, "A")
+        self.device("1-1.2", devnum="99")                     # the same stick, reconnected
+        self.assertEqual(s.port_id(2), shown)
+        self.assertEqual(s.request_port(2, False, shown)[0], 200)
+        self.unplug(2)                                        # and gone at the moment it's turned off
+        self.assertTrue(s.switch_port(2, False, shown)[0])
+        self.assertEqual(self.switch(2), "1")
+
+    def test_a_device_added_to_a_hub_is_not_turned_off(self):
+        self.device("1-1.3", idVendor="1", idProduct="2", bDeviceClass="09")
+        self.device("1-1.3.1", idVendor="0bda", idProduct="2838", serial="X", bDeviceClass="00")
+        shown = s.port_id(3)
+        self.device("1-1.3.2", idVendor="0bda", idProduct="2838", serial="X", bDeviceClass="00")     # same serial too
+        self.assertFalse(s.switch_port(3, False, shown)[0])
+        shutil.rmtree(os.path.join(self.usb, "1-1.3.2"))
+        shutil.rmtree(os.path.join(self.usb, "1-1.3.1"))      # one that's gone is fine
+        self.assertTrue(s.switch_port(3, False, shown)[0])
+
+    def test_the_root_helper_checks_again(self):
+        """The whole way: the page's request, a swap before the helper runs, and its answer."""
+        box, real = os.path.join(self.dir, "restart"), os.open
+        os.mkdir(box)
+
+        def fake_open(path, *a, **k):
+            return real(path.replace("/run/sdr-status", self.dir) if isinstance(path, str) else path, *a, **k)
+
+        def helper():
+            with mock.patch.object(s.os, "open", fake_open), \
+                    mock.patch.object(s, "radio_lock", lambda wait: True):
+                s.restart_helper()
+            return s._load_json(os.path.join(self.dir, s.PORT_RESULT))
+        with mock.patch.object(s, "RESTART_DIR", box):
+            shown = s.port_id(2)
+            self.assertEqual(s.request_port(2, False, shown)[0], 200)
+            self.device("1-1.2", serial="C")
+            result = helper()
+            self.assertEqual((result["ok"], self.switch(2)), (False, "0"))
+            self.assertIn("has changed", result["message"])
+            s._port["requested"] = 0.0
+            self.radio(2, "A")
+            self.assertEqual(s.request_port(2, False, shown)[0], 200)
+            self.assertEqual((helper()["ok"], self.switch(2)), (True, "1"))
 
     def test_protected_port_stays_on(self):
         with mock.patch.object(s, "port_protected", lambda n: "A USB drive is on this port, so it stays on."):
-            self.assertEqual(s.request_port(2, False)[0], 409)
-            self.assertFalse(s.switch_port(2, False)[0])
+            self.assertEqual(s.request_port(2, False, s.port_id(2))[0], 409)
+            self.assertFalse(s.switch_port(2, False, s.port_id(2))[0])
         self.assertEqual((self.switch(2), s.load_ports_off()), ("0", {}))
 
     def test_failure_is_not_remembered(self):
         self.stuck = True
-        self.assertFalse(s.switch_port(2, False)[0])
+        self.assertFalse(s.switch_port(2, False, s.port_id(2))[0])
         self.assertEqual(s.load_ports_off(), {})
 
     def test_hub_port_status(self):
@@ -340,9 +436,11 @@ class Ports(unittest.TestCase):
     def test_requests(self):
         for n in (0, 5, True):
             self.assertEqual(s.request_port(n, False)[0], 400)
-        self.assertEqual(s.request_port(2, False)[0], 200)
-        self.assertTrue(os.path.exists(os.path.join(self.dir, "skyharbor-port.2.off")))
-        self.assertEqual(s.request_port(4, False)[0], 429)
+        for bad in ("x", "../../etc", "0123abcd/", "0123ABCD", "0123abcd.", "0123abcd\n", ".".join(["0123abcd"] * 25)):
+            self.assertEqual(s.request_port(2, False, bad)[0], 400, bad)
+        self.assertEqual(s.request_port(2, False, s.port_id(2))[0], 200)
+        self.assertTrue(os.path.exists(os.path.join(self.dir, "skyharbor-port.2.off." + s.port_id(2))))
+        self.assertEqual(s.request_port(4, False, s.port_id(4))[0], 429)
         for bad in ("skyharbor-port.5.off", "skyharbor-port.2.off\n", "skyharbor-port.2.cycle", "xskyharbor-port.2.on"):
             self.assertIsNone(s.PORT_RE.match(bad))
 
@@ -351,7 +449,7 @@ class Ports(unittest.TestCase):
                       "Raspberry Pi Compute Module 4 Rev 1.0", "Raspberry Pi 5 Model B Rev 1.0", ""):    # Pi 5: hub not found
             with mock.patch.object(s, "_model", return_value=model):
                 self.assertEqual(s.ports_data(), {"show": False}, model)
-                self.assertEqual(s.request_port(2, False)[0], 503, model)
+                self.assertEqual(s.request_port(2, False, s.port_id(2))[0], 503, model)
 
     def test_each_model_has_its_own_picture(self):
         for model, hub, lan, where in (
@@ -367,10 +465,10 @@ class Ports(unittest.TestCase):
                 self.assertEqual((j["show"], j["lan"], j["can"], len(j["ports"])), (True, lan, False, 4))
                 self.assertEqual(j["model"], model.split(" Rev")[0])
                 self.assertEqual([p["blue"] for p in j["ports"]], [True, True, False, False] if "Pi 5" in model else [False] * 4)
-                self.assertEqual((s.request_port(2, False)[0], s.switch_port(2, False)[0]), (503, False))
+                self.assertEqual((s.request_port(2, False, s.port_id(2))[0], s.switch_port(2, False, s.port_id(2))[0]), (503, False))
 
     def test_off_ports_are_forgotten_on_another_model(self):
-        s.switch_port(2, False)
+        s.switch_port(2, False, s.port_id(2))
         with mock.patch.object(s, "_model", return_value=PI3):
             self.assertEqual((s.off_serials(), s.load_ports_off()), (set(), {}))
         self.assertEqual(s.off_serials(), {"A"})

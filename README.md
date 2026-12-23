@@ -127,6 +127,8 @@ On a **Pi 4 Model B**, each port also has a button. **Turn off** disconnects tha
 - A port you turn off stays off after a reboot, and the watchdog leaves it alone. Turn it back on before you run the installer again or use Radio setup for that stick.
 - Turning off a port with a **hub** on it disconnects everything on the hub. The hub's own ports aren't shown separately.
 - A port with a USB drive or a network adapter on it can't be turned off.
+- If something else has been plugged into a port since the page showed it, the port stays on and the page says so.
+- If you move a radio from a port that's off to another one, the watchdog looks after it again.
 - Like the Restart buttons, anyone on your home network who can open the page can press these.
 - Other models have no buttons. On a Pi 2 or 3, turning one port off can cut the power to all of them.
 

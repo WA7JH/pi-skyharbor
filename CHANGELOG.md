@@ -2,6 +2,16 @@
 
 All notable changes to Pi SkyHarbor Feeder (formerly pi-sdr-feeder). Newest first.
 
+## 2.9.1 — 2026-12-23
+
+Three fixes to the USB port buttons (Pi 4 Model B).
+
+- **A radio moved off a port you turned off is watched again.** Before, if it later dropped off its new port, the watchdog ignored it and sent no alert.
+- **A missing radio is no longer marked as turned off when something else is plugged in where it was.** That hid a real fault. It still counts as part of the port if nothing is there.
+- **Turn off now only turns off what the page showed you.** If something else has been plugged in since, including on a hub, the port stays on and the page says so. An empty port can still be turned off, so a stick that keeps reconnecting can be shut out.
+- In `ports.json`, each port has a new `id` field. Nothing in it was renamed or removed, and SDR serial numbers aren't touched.
+- Tested with a simulated Pi 4 only.
+
 ## 2.9.0 — 2026-12-22
 
 - **The USB ports picture now matches your Pi.** SkyHarbor reads the model and draws its sockets where they really are, with what's plugged into each: Pi 2 Model B, Pi 3 Model B and B+, Pi 4 Model B and Pi 5. The heading names the model.
