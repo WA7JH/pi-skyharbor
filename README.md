@@ -117,20 +117,31 @@ Tap **Status** in the bar, or open `http://PI:8095/status`. Bookmark it on your 
 
 **Restart buttons.** Each radio card and each network has a **Restart** button for its program (dump1090-fa, dump978-fa, AIS-catcher, fr24feed, piaware or the ADS-B Exchange feeder). It asks first, and each one can be restarted once every 30 seconds. A small service on the Pi restarts only those programs. Anyone on your home network who can open the page can press them, so don't open port 8095 to the internet. If you installed before version 1.9.0, set the Restart and Update buttons up once with `sudo python3 /opt/sdr-status/sdr_status.py --setup` and then `sudo systemctl restart sdr-status`.
 
-### USB ports: what's plugged in, and turning one off
+### USB ports: what's plugged in, data and power
 
 The Status page has a picture of your Pi's four USB sockets with what's plugged into each. SkyHarbor reads which model it's on and draws that one: Pi 2 Model B, Pi 3 Model B or B+, Pi 4 Model B or Pi 5. The picture is as you look into the ports with the board flat.
 
-On a **Pi 4 Model B**, each port also has a button. **Turn off** disconnects that one port, so you can shut out a failing stick without going up on the roof. **Turn on** reconnects it and restarts its decoder.
+**A USB hub** is drawn next to the Pi with all its sockets, and a cable to the port it's on. The sockets are in the hub's own order. If they run the other way on yours, press **Flip**.
 
-- **Off means disconnected, not unpowered.** The Pi 4 has one power switch for all four sockets, so the stick may still draw power, and a shorted one can still affect the others.
-- A port you turn off stays off after a reboot, and the watchdog leaves it alone. Turn it back on before you run the installer again or use Radio setup for that stick.
-- Turning off a port with a **hub** on it disconnects everything on the hub. The hub's own ports aren't shown separately.
+On a **Pi 4 Model B** there are two kinds of buttons, because disconnecting a stick and cutting its power are different things.
+
+**Data On / Data Off** is on each port, and on each hub socket if the hub can switch them one at a time. It shuts out a failing stick without going up on the roof. Data On reconnects it and restarts its decoder.
+
+- **Data Off doesn't cut the power.** The stick usually stays powered, and a shorted one can still affect the others.
+- Data Off stays that way after a reboot, and the watchdog leaves that radio alone. Turn it back on before you run the installer again or use Radio setup for that stick.
+- Turning off the port that a **hub** is on disconnects everything on the hub.
 - A port with a USB drive or a network adapter on it can't be turned off.
-- If something else has been plugged into a port since the page showed it, the port stays on and the page says so.
+- If something else has been plugged in since the page showed it, the port stays on and the page says so.
 - If you move a radio from a port that's off to another one, the watchdog looks after it again.
-- Like the Restart buttons, anyone on your home network who can open the page can press these.
-- Other models have no buttons. On a Pi 2 or 3, turning one port off can cut the power to all of them.
+
+**Pi USB power** cuts the power to all four of the Pi's sockets at once, because a Pi 4 has one power switch for them. That's what a hung stick needs.
+
+- **If your hub has its own power supply, tick the box for it.** Its sticks only lose power when the Pi's USB and the hub's own supply are both off. After you press **Power off**, the page tells you to switch the hub off, wait 30 seconds, switch it on and press **Done**.
+- Without a hub like that, the Pi turns USB off for 30 seconds and back on by itself.
+- If you forget to press Done, USB comes back on by itself after 10 minutes. A reboot also turns it on.
+- It isn't available if the Pi uses a USB drive or a USB network adapter.
+
+Like the Restart buttons, anyone on your home network who can open the page can press these. Other models have no buttons. On a Pi 2 or 3, turning one port off can cut the power to all of them.
 
 ### Radio setup: replacing or adding a dongle
 
@@ -176,9 +187,10 @@ SkyHarbor checks every radio once a minute. If one drops off USB, it turns the P
 - It waits 10 minutes between power cycles and stops after 3 tries. Then it tells you the radio needs a hands-on check: the stick, its cable, or USB power.
 - Every drop, power cycle and restart is listed in the **Watchdog** section of the Status page and in `/var/log/skyharbor-watchdog.log`, with the Pi's temperature and power flag at that moment.
 - **Phone alerts:** install the free ntfy app, subscribe to a topic name nobody could guess, and put it after `NTFY_TOPIC=` in `/etc/skyharbor-watchdog.conf`. No restart needed.
+- **What sends an alert, for every radio:** it drops off USB, its program won't stay running, or it stops hearing anything. You get another when it's working again. The time before a silent radio counts differs: 30 minutes for 1090, 3 hours for ships, 6 hours for APRS and 24 hours for UAT. Change them with `QUIET_ALERT_MINUTES_1090`, `QUIET_ALERT_MINUTES_AIS`, `QUIET_ALERT_MINUTES_APRS` and `QUIET_ALERT_MINUTES_978` in the same file (0 = never).
 - Turn it off with `ENABLED=0` in the same file.
 - **Radios that share a serial number:** if two have the same number as one of your jobs, it tells you once, and again if one of them drops off. It can't tell which is which, so it doesn't switch USB power for that. Give each its own number in Radio setup.
-- **Its limits:** a hub with its own power supply keeps its dongles powered, so there the watchdog can only reconnect them. If the Pi runs from a USB drive, the watchdog never touches USB power. Anything else on the Pi's USB ports, such as a USB Wi-Fi adapter, also loses power for those 20 seconds.
+- **Its limits:** a hub with its own power supply keeps its dongles powered, so there the watchdog can only reconnect them. Use **Pi USB power** on the Status page together with the hub's own switch. If the Pi runs from a USB drive, the watchdog never touches USB power. Anything else on the Pi's USB ports, such as a USB Wi-Fi adapter, also loses power for those 20 seconds.
 - It stays out of the way while Radio setup or the installer is writing to a dongle.
 
 If the same radio keeps dropping, or several drop together, the usual cause is power: the Pi 4 shares about 1.2 A across all its USB ports, and an amplified stick or an LNA powered through the coax can push it over. A **powered USB hub** is the fix. Also check that stick's coax and connectors for water.

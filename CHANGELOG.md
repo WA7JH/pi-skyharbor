@@ -2,6 +2,32 @@
 
 All notable changes to Pi SkyHarbor Feeder (formerly pi-sdr-feeder). Newest first.
 
+## 2.12.0 — 2026-12-24
+
+**A USB hub on the Status page**
+
+- **A hub plugged into the Pi is drawn next to it,** with all its sockets and what's in each, and a cable to the Pi port it's on. Move the hub or a stick and the picture follows within seconds. A 7-port hub made of two chips is shown as one hub.
+- **The radio cards say where each stick is,** such as "Hub, socket 3", instead of "1-1.2.1.3".
+- **Flip** turns the hub's sockets around if they run the other way on yours. SkyHarbor remembers that for the hub, whichever port it's on.
+
+**Data and power are now separate**
+
+- **Each port has a green Data On or red Data Off button.** This was "Turn off". Data Off disconnects a stick, but it usually stays powered. Sockets on a hub have the button too, if the hub can switch them one at a time.
+- **Pi USB power: a Power off button that really cuts the power,** to all four of the Pi's ports at once, for a stick that's hung. If your hub has its own power supply, it tells you when to switch that off and on. If not, the Pi does it all by itself. Then it says which radios came back.
+- **USB can't stay off by accident.** It comes back on after 10 minutes by itself, and the watchdog checks that too. It's also on after a reboot. The button isn't offered if a USB drive or a network adapter is plugged in.
+- The buttons work on a Pi 4 Model B. Other models show the picture only.
+- **If all the radios are gone and a port is set to Data Off,** the page asks whether you moved the hub there.
+
+**Phone alerts for every radio**
+
+- **You now get an alert if any radio goes silent, or its program won't stay running,** and another when it's working again. Before, alerts came only when a radio dropped off USB, and only 1090 was checked for silence, without an alert.
+- Each radio has its own limit: 30 minutes for 1090, 3 hours for ships, 6 hours for APRS and 24 hours for UAT. Change them with `QUIET_ALERT_MINUTES_1090`, `_AIS`, `_APRS` and `_978` in `/etc/skyharbor-watchdog.conf`, where 0 means never. A radio that hasn't heard anything since the Status page started isn't counted.
+
+**For other apps**
+
+- `ports.json` has new `hubs`, `power` and `hint` entries. In `status.json`, each radio has `usb_place` and `power_off`. Nothing was renamed or removed, but a radio whose port is off now has the label **USB DATA TURNED OFF** (it was **USB PORT TURNED OFF**), and there's a new one, **USB POWER IS OFF**.
+- Tested with a simulated Pi 4 and hub, and with the page in Chrome. The buttons haven't been tried on a real Pi yet.
+
 ## 2.11.0 — 2026-12-24
 
 Radio setup, for when two dongles share a serial number.

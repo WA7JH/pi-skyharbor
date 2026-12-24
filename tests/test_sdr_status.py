@@ -23,6 +23,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import sdr_status as s  # noqa: E402
 
 REAL_PORTS_CONNECTED = s.ports_connected
+REAL_HUB_CAN_SWITCH = s.hub_can_switch
 PI2 = "Raspberry Pi 2 Model B Rev 1.1"
 PI3 = "Raspberry Pi 3 Model B Plus Rev 1.3"
 PI4 = "Raspberry Pi 4 Model B Rev 1.4"
@@ -400,8 +401,8 @@ class IdleRadios(unittest.TestCase):
         self.assertFalse([c for c in self.ran if c[1] == "enable"])
 
 
-class Ports(unittest.TestCase):
-    """The USB ports section, on a simulated Pi 4 with a fake /sys/bus/usb/devices."""
+class UsbBench(unittest.TestCase):
+    """A simulated Pi 4 with a fake /sys/bus/usb/devices."""
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -431,6 +432,8 @@ class Ports(unittest.TestCase):
         for name, new in {
                 "USB_DEVICES": self.usb, "WATCHDOG_DIR": tmp.name, "RUN_DIR": tmp.name, "RESTART_DIR": tmp.name,
                 "PORTS_OFF_FILE": os.path.join(tmp.name, "ports-off.json"),
+                "SOCKETS_OFF_FILE": os.path.join(tmp.name, "sockets-off.json"), "POWER_FILE": os.path.join(tmp.name, "usb-power.json"),
+                "SETTINGS_FILE": os.path.join(tmp.name, "settings.json"), "_seen": {"ports": {}, "hubs": {}}, "_power": {"requested": 0.0},
                 "WATCHDOG_STATE": os.path.join(tmp.name, "state.json"),
                 "WATCHDOG_STATUS": os.path.join(tmp.name, "status.json"),
                 "DONGLES": [A, B], "_model": lambda: PI4, "_write_switch": switch, "usb_list": self.radios,
@@ -469,13 +472,17 @@ class Ports(unittest.TestCase):
     def switch(self, n, side="1-1:1.0/1-1-port%d"):
         return s.read(os.path.join(self.usb, side % n, "disable"))
 
+
+class Ports(UsbBench):
+    """The USB ports section."""
+
     def test_which_port_a_device_is_on(self):
         for name, n in {"1-1.2": 2, "1-1.3.4": 3, "2-1": 1, "2-2.1": 2, "1-1": None, "1-1.2:1.0": None, "usb2": None,
                         "3-1": None, "1-1.5": None, "": None}.items():
             self.assertEqual(s.port_of(name), n, name)
 
     def test_off_and_on(self):
-        self.assertEqual(s.switch_port(2, False, s.port_id(2)), (True, "Port 2 is off."))
+        self.assertEqual(s.switch_port(2, False, s.port_id(2)), (True, "Port 2's data is off."))
         self.assertEqual([self.switch(n) for n in (1, 2, 3, 4)], ["0", "1", "0", "0"])
         self.assertEqual(self.switch(2, "2-0:1.0/usb2-port%d"), "1")
         self.assertEqual(s.off_serials(), {"A"})
@@ -697,6 +704,372 @@ class Ports(unittest.TestCase):
 
     def test_hub_behind_a_socket(self):
         self.assertEqual([s._port_parent(x) for x in ("1-1.2", "1-1.1.3", "3-1")], [("1-1", 2), ("1-1.1", 3), ("usb3", 1)])
+
+
+class Hub(UsbBench):
+    """A 7-port hub: two 4-port chips, one plugged into port 1 of the other. A is in socket 1, B in socket 5."""
+    MODEL = {"idVendor": "045b", "idProduct": "0209", "bDeviceClass": "09", "maxchild": "4", "bmAttributes": "e0"}
+
+    def setUp(self):
+        super().setUp()
+        self.unplug_all()
+        self.can, self.obeys, self.on_hub, self.power = True, True, {".1.1": "A", ".2": "B"}, True
+        self.port = 2
+        self.plug_hub(2)
+        real = s._write_switch
+
+        def switch(path, value):
+            hub, _, n = path.split("/")[-2].rpartition("-port")
+            if hub.count(".") == 0:                        # one of the Pi's own ports
+                real(path, value)
+                if hub == "1-1" and int(n) == self.port:
+                    self.remove_hub() if value == "1" else self.plug_hub(self.port)
+                return
+            with open(path, "w") as f:
+                f.write(value)
+            at = hub[len("1-1.%d" % self.port):] + "." + n
+            if at in self.on_hub and self.obeys:
+                self.stick(at) if value == "0" else shutil.rmtree(os.path.join(self.usb, hub + "." + n), ignore_errors=True)
+
+        def uhubctl(target, action):
+            self.powered.append((target[1], action))
+            if target == ["-l", "1-1"]:
+                self.power = action == "on"
+                self.plug_hub(self.port) if self.power else self.remove_hub()
+            return True
+        self.powered, self.ran, self.timer = [], [], 0
+        for name, new in {"_write_switch": switch, "_uhubctl": uhubctl, "hub_can_switch": lambda c: self.can,
+                          "usb_storage_in_use": lambda: False}.items():
+            p = mock.patch.object(s, name, new)
+            p.start()
+            self.addCleanup(p.stop)
+        real_run = subprocess.run
+
+        def run(cmd, *a, **k):
+            if cmd[0] not in ("systemctl", "systemd-run"):
+                return real_run(cmd, *a, **k)
+            self.ran.append(cmd)
+            return subprocess.CompletedProcess(cmd, self.timer if cmd[0] == "systemd-run" else 0, "", "")
+        for p in (mock.patch.object(s.subprocess, "run", run), mock.patch.object(s.shutil, "which", return_value="/usr/sbin/uhubctl")):
+            p.start()
+            self.addCleanup(p.stop)
+        self.save_status(hub_switch=["045b:0209"])
+
+    def save_status(self, **data):
+        with open(s.WATCHDOG_STATUS, "w") as f:
+            json.dump(data, f)
+
+    def unplug_all(self):
+        for n in list(self.plugged):
+            shutil.rmtree(os.path.join(self.usb, "1-1.%d" % n))
+        self.plugged = {}
+
+    def stick(self, at):
+        self.device("1-1.%d%s" % (self.port, at), idVendor="0bda", idProduct="2838", serial=self.on_hub[at], bDeviceClass="00")
+
+    def plug_hub(self, n):
+        self.port, top = n, "1-1.%d" % n
+        for chip in (top, top + ".1"):
+            self.device(chip, **self.MODEL)
+            for i in range(1, 5):
+                self.put("%s:1.0/%s-port%d/disable" % (chip, chip, i), "0")
+        for at in self.on_hub:
+            self.stick(at)
+
+    def remove_hub(self):
+        for d in s.glob.glob(os.path.join(self.usb, "1-1.%d*" % self.port)):
+            shutil.rmtree(d)
+
+    def hub(self):
+        hubs = s.ports_data()["hubs"]
+        self.assertEqual(len(hubs), 1)
+        return hubs[0]
+
+    def socket_switch(self, name):
+        hub, _, n = name.rpartition(".")
+        return s.read(os.path.join(self.usb, "%s:1.0/%s-port%s/disable" % (hub, hub, n)))
+
+    def off(self, name):
+        return s.switch_socket(name, False, s.devices_id(s.socket_devices(name)))
+
+    def test_two_chips_are_drawn_as_one_hub(self):
+        h = self.hub()
+        self.assertEqual([x["usb_port"] for x in h["sockets"]],
+                         ["1-1.2.1.1", "1-1.2.1.2", "1-1.2.1.3", "1-1.2.1.4", "1-1.2.2", "1-1.2.3", "1-1.2.4"])
+        self.assertEqual([x["pic"] for x in h["sockets"]], ["ADS-B", "Empty", "Empty", "Empty", "AIS", "Empty", "Empty"])
+        self.assertEqual((h["port"], h["id"], h["own"], h["flip"], h["gone"]), (2, "045b:0209", True, False, False))
+        self.assertTrue(all(x["can"] and x["on"] for x in h["sockets"]))
+        self.assertEqual({c["name"]: c["usb_place"] for c in s.status()["dongles"]}, {"ADS-B": "Hub, socket 1", "AIS": "Hub, socket 5"})
+
+    def test_another_model_of_hub_in_a_socket_is_not_part_of_it(self):
+        self.device("1-1.2.3", idVendor="1", idProduct="2", bDeviceClass="09", maxchild="4")
+        self.device("1-1.2.3.1", idVendor="0bda", idProduct="2838", serial="C", bDeviceClass="00")
+        sockets = self.hub()["sockets"]
+        self.assertEqual((len(sockets), sockets[5]["pic"], sockets[5]["text"]), (7, "Hub", "1 other device"))
+
+    def test_the_hub_can_be_on_any_port(self):
+        for n in (1, 3, 4, 2):
+            self.remove_hub()
+            self.plug_hub(n)
+            h = self.hub()
+            self.assertEqual((h["port"], [x["pic"] for x in h["sockets"] if x["used"]]), (n, ["ADS-B", "AIS"]))
+            self.assertEqual(s.ports_data()["ports"][n - 1]["pic"], "Hub")
+
+    def test_a_socket_off_and_on(self):
+        self.assertEqual(self.off("1-1.2.1.1"), (True, "Hub socket 1's data is off."))
+        self.assertEqual((self.socket_switch("1-1.2.1.1"), self.socket_switch("1-1.2.2"), self.switch(2)), ("1", "0", "0"))
+        self.assertEqual(s.off_serials(), {"A"})
+        x = self.hub()["sockets"][0]
+        self.assertEqual((x["on"], x["pic"], x["serial"], x["can"]), (False, "ADS-B", "A", True))
+        self.assertEqual({c["serial"]: c["label"] for c in s.status()["dongles"]}["A"], "USB DATA TURNED OFF")
+        self.assertEqual(s.switch_socket("1-1.2.1.1", True), (True, "Hub socket 1's data is on, and ADS-B restarted."))
+        self.assertEqual((self.socket_switch("1-1.2.1.1"), s.load_sockets_off(), self.restarted), ("0", [], ["dump1090-fa"]))
+
+    def test_an_off_socket_stays_off_when_the_hub_moves(self):
+        self.off("1-1.2.1.1")
+        self.remove_hub()
+        self.plug_hub(4)                                      # Linux turns every socket on
+        self.assertEqual(self.socket_switch("1-1.4.1.1"), "0")
+        s.apply_ports_off()
+        self.assertEqual((self.socket_switch("1-1.4.1.1"), self.socket_switch("1-1.4.2")), ("1", "0"))
+        self.assertFalse(self.hub()["sockets"][0]["on"])
+        self.assertTrue(s.switch_socket("1-1.4.1.1", True)[0])
+        self.assertEqual(s.load_sockets_off(), [])
+
+    def test_with_two_hubs_alike_only_the_same_port_counts(self):
+        e = {"hub": "045b:0209", "at": ".1.1", "port": 2}
+        two = {n: {"name": "1-1.%d" % n, "id": "045b:0209", "sockets": ["1-1.%d.1.1" % n]} for n in (1, 2, 4)}
+        self.assertEqual(s.socket_path(e, two), "1-1.2.1.1")
+        del two[2]
+        self.assertEqual(s.socket_path(e, two), "")
+        del two[1]
+        self.assertEqual(s.socket_path(e, two), "1-1.4.1.1")
+
+    def test_flip_and_own_supply_move_with_the_hub(self):
+        self.assertEqual(s.save_hub("045b:0209", "flip", True)[0], 200)
+        self.assertEqual(s.save_hub("045b:0209", "own", False)[0], 200)
+        for bad in (("9999:0000", "flip", True), ("045b:0209", "x", True), ("045b:0209", "flip", "yes")):
+            self.assertEqual(s.save_hub(*bad)[0], 400)
+        self.remove_hub()
+        self.plug_hub(3)
+        self.assertEqual((self.hub()["flip"], self.hub()["own"]), (True, False))
+
+    def test_a_hub_that_only_says_it_can_switch(self):
+        self.obeys = False
+        ok, message = self.off("1-1.2.1.1")
+        self.assertFalse(ok)
+        self.assertIn("may not support it", message)
+        self.assertEqual((self.socket_switch("1-1.2.1.1"), s.load_sockets_off()), ("0", []))
+
+    def test_a_hub_that_cannot_switch_has_no_buttons(self):
+        self.can = False
+        self.save_status(hub_switch=[])
+        self.assertFalse(any(x["can"] for x in self.hub()["sockets"]))
+        self.assertFalse(self.off("1-1.2.1.1")[0])
+        self.assertEqual(s.load_sockets_off(), [])
+
+    def test_socket_requests(self):
+        shown = s.devices_id(s.socket_devices("1-1.2.1.1"))
+        for bad in ("1-1.2", "1-1.2.1", "1-1.2.9", "x", "../1", ""):          # a Pi port, a chip and nonsense
+            self.assertEqual(s.request_socket(bad, False, shown)[0], 400, bad)
+            self.assertFalse(s.switch_socket(bad, False, shown)[0], bad)
+        self.assertEqual(s.request_socket("1-1.2.1.1", False, "")[0], 409)     # the page didn't show this stick
+        self.assertFalse(s.switch_socket("1-1.2.1.1", False, "")[0])
+        self.assertEqual(s.request_socket("1-1.2.1.1", False, shown)[0], 200)
+        name = "skyharbor-socket.1-1.2.1.1.off." + shown
+        self.assertTrue(os.path.exists(os.path.join(self.dir, name)))
+        self.assertEqual(s.SOCKET_RE.match(name).groups(), ("1-1.2.1.1", "off", "." + shown))
+        with mock.patch.object(s, "protected", lambda here: "A USB drive is on this port, so it stays on."):
+            self.assertEqual(s.request_socket("1-1.2.1.1", False, shown), (409, "A USB drive is on this socket, so it stays on."))
+
+    def run_watchdog(self, times):
+        with mock.patch.object(s, "radio_lock", lambda wait: True), mock.patch.object(s.os, "geteuid", return_value=0), \
+                mock.patch.object(s, "wd_conf", lambda: dict(s.WATCHDOG_DEFAULTS)), mock.patch.object(s, "_svc_state", lambda u: "active"), \
+                mock.patch.object(s, "_page_cards", dict), \
+                mock.patch.object(s, "usb_power_cycle", side_effect=AssertionError("no power cycle expected")):
+            for _ in range(times):
+                s.watchdog()
+
+    def test_watchdog_leaves_an_off_socket_alone_and_turns_it_off_again(self):
+        self.off("1-1.2.2")
+        s._write_switch(os.path.join(self.usb, "1-1.2:1.0/1-1.2-port2/disable"), "0")      # as after a reboot
+        self.run_watchdog(4)
+        self.assertEqual(self.socket_switch("1-1.2.2"), "1")
+        info = s._load_json(s.WATCHDOG_STATUS)
+        self.assertEqual((info["missing"], info["off"], info["hub_switch"]), ([], ["AIS"], ["045b:0209"]))
+
+    def test_usb_3_side(self):
+        for chip in ("2-2", "2-2.1"):
+            self.device(chip, idVendor="045b", idProduct="0210", bDeviceClass="09", maxchild="4")
+            self.put("%s:1.0/%s-port3/disable" % (chip, chip), "0")
+        self.assertEqual(s._usb3_twin("1-1.2.1.3"), "2-2.1.3")
+        self.assertEqual(len(s.socket_switches("1-1.2.1.3")), 2)
+        self.device("2-2.1.3", idVendor="9", idProduct="9", bDeviceClass="00", product="Thing")
+        self.assertEqual(self.hub()["sockets"][2]["name"], "Thing")
+        self.device("2-2.1", maxchild="3")                    # not the same shape: leave the USB 3 side alone
+        self.assertEqual(s._usb3_twin("1-1.2.1.3"), "")
+
+    def test_power_off_and_done(self):
+        self.assertTrue(s.power_data()["can"])
+        s.power_request("off")
+        self.assertEqual([x for x in self.powered], [("1-1", "off"), ("2", "off")])
+        self.assertEqual([c[2] for c in self.ran if c[:2] == ["systemctl", "stop"]][1:], ["dump1090-fa", "ais-catcher"])
+        timer = next(i for i, c in enumerate(self.ran) if c[0] == "systemd-run")
+        self.assertLess(timer, next(i for i, c in enumerate(self.ran) if "dump1090-fa" in c))     # the way back on comes first
+        self.assertIn("--on-active=600", self.ran[timer])
+        pw = s.power_data()
+        self.assertEqual((pw["on"], pw["auto"], 590 < pw["left"] <= 600), (False, False, True))
+        self.assertEqual({c["label"] for c in s.status()["dongles"]}, {"USB POWER IS OFF"})
+        self.assertEqual(s.request_port(1, False)[0], 409)    # nothing else is switched meanwhile
+        self.assertFalse(s.switch_port(1, False)[0])
+        s.power_request("on")
+        self.assertEqual((s.load_power(), self.restarted), (None, ["dump1090-fa", "ais-catcher"]))
+        with mock.patch.object(s, "write_radio_result") as w:
+            s.power_request("on")                             # Done and the timer at once: the second does nothing
+            self.assertEqual(w.call_args[0][0]["message"], "The Pi's USB power is on.")
+        self.assertEqual(len(self.powered), 4)
+
+    def test_the_hub_stays_in_the_picture_while_it_has_no_power(self):
+        before = [x["pic"] for x in self.hub()["sockets"]]
+        s.power_off()
+        h = self.hub()
+        self.assertEqual((h["gone"], [x["pic"] for x in h["sockets"]]), (True, before))
+        self.assertEqual({x["text"] for x in h["sockets"]}, {"No power"})
+        self.assertEqual(s.ports_data()["ports"][1]["pic"], "Hub")
+        s.power_on()
+        self.assertFalse(self.hub()["gone"])
+        s.switch_port(2, False, s.port_id(2))
+        self.assertEqual({x["text"] for x in self.hub()["sockets"]}, {"Offline"})
+        s.switch_port(2, True)
+        self.remove_hub()                                     # really unplugged
+        self.assertEqual(s.ports_data()["hubs"], [])
+
+    def test_ports_and_sockets_that_were_off_stay_off_after_power(self):
+        s.switch_port(1, False)
+        self.off("1-1.2.2")
+        s.power_off()
+        s._write_switch(os.path.join(self.usb, "1-1:1.0/1-1-port1/disable"), "0")          # as uhubctl does
+        r = s.power_on()
+        self.assertEqual((self.switch(1), self.socket_switch("1-1.2.2")), ("1", "1"))
+        self.assertEqual((r["ok"], r["back"], r["missing"]), (True, ["ADS-B"], []))
+
+    def test_a_stick_that_does_not_come_back_is_named(self):
+        s.power_off()
+        del self.on_hub[".1.1"]
+        r = s.power_on()
+        self.assertEqual((r["ok"], r["back"], r["missing"]), (False, ["AIS"], ["ADS-B"]))
+
+    def test_all_by_itself(self):
+        s.power_request("cycle")
+        self.assertEqual([a for _, a in self.powered], ["off", "off", "on", "on"])
+        self.assertIsNone(s.load_power())
+
+    def test_no_power_off_without_a_way_back(self):
+        self.timer = 1
+        self.assertFalse(s.power_off()[0])
+        self.assertEqual((self.powered, s.load_power()), ([], None))
+
+    def test_power_that_cannot_all_be_cut_comes_back(self):
+        with mock.patch.object(s, "_uhubctl", lambda t, a: self.powered.append((t[1], a)) or a == "on"):
+            self.assertFalse(s.power_off()[0])
+        self.assertEqual(([a for _, a in self.powered][-2:], s.load_power()), (["on", "on"], None))
+
+    def test_watchdog_waits_then_turns_power_on(self):
+        s.power_off()
+        self.run_watchdog(5)
+        self.assertEqual((s._load_json(s.WATCHDOG_STATUS)["paused"], len(self.powered)), (True, 2))
+        now = time.monotonic()
+        with mock.patch.object(s.time, "monotonic", lambda: now + 700):        # the timer never came
+            self.run_watchdog(1)
+        self.assertEqual((s.load_power(), [a for _, a in self.powered]), (None, ["off", "off", "on", "on"]))
+
+    def test_watchdog_keeps_trying_if_power_does_not_come_on(self):
+        s.power_off()
+        with mock.patch.object(s, "_uhubctl", lambda t, a: False):
+            self.assertFalse(s.power_on()["ok"])
+        self.assertTrue(s.load_power())
+        now = time.monotonic()
+        with mock.patch.object(s.time, "monotonic", lambda: now + 61):
+            self.run_watchdog(1)
+        self.assertIsNone(s.load_power())
+
+    def test_power_is_left_alone_with_a_drive_or_network_on_usb(self):
+        with mock.patch.object(s, "port_protected", lambda n: "A network adapter is on this port, so it stays on." if n == 3 else ""):
+            self.assertEqual(s.request_power("off"), (409, "A network adapter is on port 3, so USB power stays on."))
+            self.assertFalse(s.power_off()[0])
+        with mock.patch.object(s, "usb_storage_in_use", lambda: True):
+            self.assertFalse(s.power_off()[0])
+        with mock.patch.object(s.shutil, "which", return_value=None):
+            self.assertIn("apt install uhubctl", s.power_data()["why"])
+        self.assertEqual((s.request_power("maybe")[0], self.powered), (400, []))
+
+    def test_no_update_while_power_is_off(self):
+        s.power_off()
+        with mock.patch.object(s, "update_available", lambda: True), \
+                mock.patch.object(s.urllib.request, "urlopen", side_effect=AssertionError("no download expected")):
+            self.assertEqual(s.request_update()[0], 409)
+            s.install_update()
+
+    def test_hint_when_the_hub_was_moved_to_a_port_that_is_off(self):
+        s.switch_port(1, False)
+        s.switch_port(3, False)
+        self.assertEqual(s.ports_data()["hint"], "")
+        self.remove_hub()
+        self.assertIn("Did you move the hub or a stick? Ports 1 and 3 are set to Data Off.", s.ports_data()["hint"])
+
+    def test_hub_descriptor(self):
+        for low, individual in ((0xE9, True), (0xE8, False), (0xEA, False)):
+            def ioctl(fd, code, c):
+                self.assertEqual((c.bRequestType, c.bRequest, c.wValue), (0xA0, 6, 0x2900))
+                s.ctypes.memmove(c.data, bytes((9, 0x29, 4, low, 0)), 5)
+            self.device("1-1.2", busnum="1", devnum="5")
+            with mock.patch.object(s.os, "open", return_value=9), mock.patch.object(s.os, "close"), mock.patch.object(s.fcntl, "ioctl", ioctl):
+                self.assertEqual(REAL_HUB_CAN_SWITCH("1-1.2"), individual)
+
+
+class Alerts(unittest.TestCase):
+    """watch_trouble(): every radio gets phone alerts, not only 1090."""
+    RADIOS = {"dump1090-fa": 30, "ais-catcher": 180, "dump978-fa": 1440, "skyharbor-aprs": 360}
+
+    def setUp(self):
+        self.st, self.said, self.state, self.enabled = {}, [], "active", True
+        for name, new in (("_svc_state", lambda u: self.state), ("_svc_enabled", lambda u: self.enabled)):
+            p = mock.patch.object(s, name, new)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def check(self, unit, age, times=1, conf=(), plugged=True):
+        d = {"serial": "S", "name": "R", "band": "b", "service": unit}
+        for _ in range(times):
+            s.watch_trouble(self.st, dict(s.WATCHDOG_DEFAULTS, **dict(conf)), d, {"S": {"pending": None}} if plugged else {},
+                            {"S": {"last_age": age}}, lambda ev, *a: self.said.append(ev), lambda text: self.said.append("OK"))
+        said, self.said = self.said, []
+        return said
+
+    def test_every_radio_that_goes_quiet(self):
+        for unit, minutes in self.RADIOS.items():
+            with self.subTest(unit):
+                self.st = {}
+                self.assertEqual(self.check(unit, minutes * 60 - 1), [])
+                self.assertEqual(self.check(unit, minutes * 60, 5), ["QUIET"])           # once
+                self.assertEqual(self.check(unit, None), [])                            # the page restarted: no news
+                self.assertEqual(self.check(unit, 5, 3), ["OK"])
+
+    def test_every_radio_whose_program_stops(self):
+        for unit in self.RADIOS:
+            with self.subTest(unit):
+                self.st, self.state = {}, "failed"
+                self.assertEqual(self.check(unit, 5, 2), [])                            # a restart gets time to work
+                self.assertEqual(self.check(unit, 5, 5), ["STOPPED"])
+                self.state = "active"
+                self.assertEqual(self.check(unit, 5, 3), ["OK"])
+
+    def test_no_alert(self):
+        self.assertEqual(self.check("dump978-fa", None, 9), [])                         # never heard anything
+        self.assertEqual(self.check("ais-catcher", 99999999, 9, {"QUIET_ALERT_MINUTES_AIS": "0"}), [])
+        self.assertEqual(self.check("ais-catcher", 99999999, 9, plugged=False), [])     # that has its own alert
+        self.enabled = False
+        self.assertEqual(self.check("ais-catcher", 99999999, 9), [])
 
 
 class ProtectedPorts(unittest.TestCase):
