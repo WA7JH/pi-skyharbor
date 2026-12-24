@@ -863,8 +863,10 @@ class Installer(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.dir = tmp.name
         self.dongles, self.adsbx = os.path.join(tmp.name, "dongles.json"), os.path.join(tmp.name, "adsbexchange")
-        for name, path in (("DONGLES_FILE", self.dongles), ("ADSBX_CONF", self.adsbx)):
-            p = mock.patch.object(s, name, path)
+        self.usb = []
+        for name, new in (("DONGLES_FILE", self.dongles), ("ADSBX_CONF", self.adsbx),
+                          ("usb_list", lambda: [{"eff": x} for x in self.usb])):
+            p = mock.patch.object(s, name, new)
             p.start()
             self.addCleanup(p.stop)
 
@@ -882,6 +884,12 @@ class Installer(unittest.TestCase):
     def test_radios_added_later_stay(self):
         every = [dict(j["entry"]) for j in s.JOBS]
         self.assertEqual(self.radios(every, ["1090", "ais"]), every)
+
+    def test_a_radio_an_older_installer_dropped_comes_back(self):
+        self.usb = ["00001090", "00000978", "SKY00001"]
+        two = [dict(s.JOBS[0]["entry"]), dict(s.JOBS[2]["entry"])]
+        self.assertEqual([d["service"] for d in self.radios(two, ["1090", "ais"])],
+                         ["dump1090-fa", "ais-catcher", "dump978-fa"])
 
     def test_changed_settings_stay_but_the_serial_is_the_one_just_written(self):
         mine = dict(s.JOBS[0]["entry"], quiet_after=99, serial="SKY00001")

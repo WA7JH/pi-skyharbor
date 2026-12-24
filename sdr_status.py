@@ -2553,7 +2553,8 @@ def job_serial(job):
 
 def set_radios(job_ids):
     """Installer step, as root: list the aircraft and ship radios that were chosen.
-    Radios added later on the Radio setup page (UAT, APRS) stay, and so do changed settings."""
+    Radios added later on the Radio setup page (UAT, APRS) stay, and so do changed settings.
+    One that's missing is put back if its dongle is plugged in: up to 2.9.3 the installer dropped them."""
     mine = {j["entry"]["service"]: j for j in JOBS if j["id"] in ("1090", "ais")}
     try:
         with open(DONGLES_FILE) as f:
@@ -2568,7 +2569,12 @@ def set_radios(job_ids):
         elif job["id"] in job_ids:          # the installer has just labelled its dongle with this serial
             out.append(dict(job["entry"], **dict(d, serial=job["entry"]["serial"])))
     have = {d["service"] for d in out}
-    out += [dict(j["entry"]) for s, j in mine.items() if j["id"] in job_ids and s not in have]
+    plugged = {u["eff"] for u in usb_list()}
+    for j in JOBS:
+        entry = j["entry"]
+        wanted = j["id"] in job_ids if entry["service"] in mine else entry["serial"] in plugged
+        if wanted and entry["service"] not in have:
+            out.append(dict(entry))
     tmp = DONGLES_FILE + ".new"
     with open(tmp, "w") as f:
         json.dump(out, f, indent=2)
