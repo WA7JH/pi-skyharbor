@@ -17,7 +17,7 @@
 # =============================================================================
 set -u
 
-SKYHARBOR_VERSION=2.9.5
+SKYHARBOR_VERSION=2.10.0
 
 LOG=/var/log/pi-sdr-feeder.log
 STATE=/etc/pi-sdr-feeder.conf
@@ -56,6 +56,77 @@ save_answers() {
       printf '%s=%q\n' "$v" "${!v:-}"
     done > "$STATE" )
   chmod 600 "$STATE"
+}
+
+# A Pi left on UTC starts SkyHarbor's "today" records and its log times at the wrong hour. Raspberry Pi
+# Imager normally sets the time zone, so only ask when it's still UTC.
+check_timezone() {
+  local tz new matches
+  tz=$(timedatectl show -p Timezone --value 2>/dev/null)
+  case "$tz" in
+    ""|UTC|Etc/UTC|UCT|Etc/UCT|Universal|Etc/Universal|Zulu|Etc/Zulu|GMT|Etc/GMT) ;;
+    *) ok "Time zone: $tz"; return 0 ;;
+  esac
+  echo "  This Pi's clock is on UTC, so \"today\" on the Status page would start at the wrong hour."
+  echo "  Enter your time zone, such as America/Los_Angeles, or a nearby big city to search for."
+  while true; do
+    ask new "Time zone (leave blank to stay on UTC)" ""
+    new="${new// /_}"
+    [ -z "$new" ] && { ok "Time zone: staying on UTC."; return 0; }
+    matches=$(timedatectl list-timezones 2>/dev/null | grep -iF -- "$new")
+    # The whole name, whatever its capitals, or the only one that fits
+    tz=$(grep -ixF -- "$new" <<< "$matches" || true)
+    [ -z "$tz" ] && [ -n "$matches" ] && [ "$(wc -l <<< "$matches")" -eq 1 ] && tz="$matches"
+    if [ -n "$tz" ]; then
+      if run timedatectl set-timezone "$tz"; then ok "Time zone: $tz"
+      else warn "Could not set the time zone. Later, run:  sudo timedatectl set-timezone $tz"; fi
+      return 0
+    elif [ -n "$matches" ]; then
+      echo "  Which one? Enter it in full:"; head -12 <<< "$matches" | sed 's/^/    /'
+    else
+      echo "  No time zone matches that. Try the nearest big city."
+    fi
+  done
+}
+
+# AIS-catcher: every install gets this version, checked against these SHA-256 sums.
+# To move to a newer one, change them all together and test it on a Pi first.
+AIS_VERSION=v0.70
+AIS_COMMIT=8833c64b3da0c42e9a724b9bd13eaab2fffadcca       # what v0.70 is, in case the tag is ever moved
+AIS_SCRIPT_SHA=2b231f72e12c09b09d365ec679d1a4f741ffd3d1e1b073c16bcf647c4d0bedb3
+ais_package_sha() {   # ais_package_sha bookworm_arm64  -> prints the package's sum, or nothing if there isn't one
+  case "$1" in
+    bookworm_arm64) echo 6828911344adb50d7d72c607fe020692efd26867613323fecabd3a2e64838782 ;;
+    bookworm_armhf) echo 87f6686469ceeecec25f338b528d51a8d0a9ba4ec880e33e7e9bb53975061766 ;;
+    trixie_arm64)   echo bae57565b6597667b2b4864ddc9b623948879b41b00b8c66cee47e4e3ac708cd ;;
+    trixie_armhf)   echo 21194741d2b946e3e1471999992be935a1765e0744aebafcc956a1d74a396bdb ;;
+  esac
+}
+fetch_checked() {   # fetch_checked URL SHA256 FILE
+  curl -fsSL --retry 2 -o "$3" "$1" || { echo "Could not download $1"; return 1; }
+  echo "$2  $3" | sha256sum -c --quiet - || { echo "Not the expected file: $1"; return 1; }
+}
+install_aiscatcher() {
+  local dir system sum package rc
+  local repo=https://github.com/jvde-github/AIS-catcher
+  dir=$(mktemp -d) || return 1
+  system="${VERSION_CODENAME:-unknown}_$(dpkg --print-architecture)"
+  sum=$(ais_package_sha "$system")
+  echo "AIS-catcher $AIS_VERSION for $system"
+  fetch_checked "https://raw.githubusercontent.com/jvde-github/AIS-catcher/$AIS_COMMIT/scripts/aiscatcher-install" \
+    "$AIS_SCRIPT_SHA" "$dir/install" || { rm -rf "$dir"; return 1; }
+  if [ -n "$sum" ]; then
+    package="ais-catcher_debian_$system.deb"
+    fetch_checked "$repo/releases/download/$AIS_VERSION/$package" "$sum" "$dir/$package" || { rm -rf "$dir"; return 1; }
+    # Its installer always downloads the newest test build. Give it the file just checked instead.
+    sed -i "s#$repo/releases/download/Edge/#file://$dir/#" "$dir/install"
+    grep -q "file://$dir/" "$dir/install" || { rm -rf "$dir"; return 1; }
+    bash "$dir/install" -p -b "$AIS_VERSION" < /dev/null; rc=$?      # -b: what it builds if the package won't install
+  else
+    bash "$dir/install" -b "$AIS_VERSION" < /dev/null; rc=$?         # no package for this system, so build that version
+  fi
+  rm -rf "$dir"
+  return "$rc"
 }
 
 # ---- 0. checks ---------------------------------------------------------------
@@ -132,6 +203,7 @@ ask NAME "Station name, no spaces (e.g. YOURCALL-Town)" "${NAME:-}"
 NAME="${NAME// /-}"
 [[ "$LAT" =~ ^-?[0-9]+(\.[0-9]+)?$ && "$LON" =~ ^-?[0-9]+(\.[0-9]+)?$ && "$ALT_FT" =~ ^-?[0-9]+$ ]] \
   || die "Latitude/longitude must be decimal numbers and height a whole number of feet."
+check_timezone
 echo
 echo "  Which feeds do you want?"
 if [ "$AIS_ONLY" = y ]; then
@@ -301,8 +373,7 @@ fi
 if [ "$DO_AIS" = y ]; then
   say "Step 5 of 7: ship decoder (AIS-catcher)"
   if ! command -v AIS-catcher >/dev/null 2>&1; then
-    bash -c "$(curl -fsSL https://raw.githubusercontent.com/jvde-github/AIS-catcher/main/scripts/aiscatcher-install) _ -p" >> "$LOG" 2>&1 \
-      || die "AIS-catcher install failed. See $LOG"
+    install_aiscatcher >> "$LOG" 2>&1 || die "AIS-catcher install failed. See $LOG"
   fi
   [ -f /etc/AIS-catcher/config.json ] || die "AIS-catcher config not found."
   cp -n /etc/AIS-catcher/config.json /etc/AIS-catcher/config.json.orig 2>/dev/null

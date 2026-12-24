@@ -3,6 +3,7 @@
 Nothing here touches real USB hubs, services or the network.
 """
 import collections
+import gzip
 import hashlib
 import http.client
 import io
@@ -14,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -981,6 +983,227 @@ class Update(unittest.TestCase):
     def test_older_or_damaged_files_are_not_installed(self):
         self.assertEqual(self.update('VERSION = "1.0.0"\n', "1.0.0"), "old")
         self.assertEqual(self.update('VERSION = "99.0.0"\ndef (', "99.0.0"), "old")
+
+
+class StaleData(unittest.TestCase):
+    """aircraft.json is only believed while the decoder keeps writing it."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.files = {"1090": os.path.join(tmp.name, "1090.json"), "UAT": os.path.join(tmp.name, "978.json")}
+        self.dongles = [{"serial": "1", "name": "ADS-B", "band": "1090 MHz", "service": "dump1090-fa", "feed_port": 1,
+                         "quiet_after": 30, "aircraft_json": self.files["1090"]},
+                        {"serial": "2", "name": "UAT", "band": "978 MHz", "service": "dump978-fa", "feed_port": 2,
+                         "quiet_after": 120, "aircraft_json": self.files["UAT"]}]
+        for name, new in (("DONGLES", self.dongles), ("off_serials", lambda: set())):
+            p = mock.patch.object(s, name, new)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def write(self, src, age, **extra):
+        with open(self.files[src], "w") as f:
+            json.dump(dict({"now": time.time() - age, "aircraft": [
+                {"hex": "a1b2c3", "lat": 47.6, "lon": -122.6, "seen_pos": 0.5}, {"hex": "a1b2c4"}]}, **extra), f)
+
+    def on_map(self):
+        return [a["src"] for a in s.map_aircraft()]
+
+    def test_an_hour_old_file_puts_nothing_on_the_map(self):
+        self.write("1090", 3600)
+        self.assertEqual(self.on_map(), [])
+
+    def test_each_receiver_is_judged_on_its_own(self):
+        for old, new in (("1090", "UAT"), ("UAT", "1090")):
+            with self.subTest(old=old):
+                self.write(old, 3600)
+                self.write(new, 1)
+                self.assertEqual(self.on_map(), [new])
+                self.assertEqual({x["src"]: x["ok"] for x in s.map_sources()}, {old: False, new: True})
+
+    def test_the_limit(self):
+        self.write("1090", s.AIRCRAFT_STALE - 5)
+        self.assertEqual(self.on_map(), ["1090"])
+        self.write("1090", s.AIRCRAFT_STALE + 5)
+        self.assertEqual(self.on_map(), [])
+
+    def test_counts(self):
+        self.write("1090", 1)
+        self.assertEqual(s.aircraft_counts(self.files["1090"]), (2, 1))
+        self.write("1090", 3600)
+        self.assertIsNone(s.aircraft_counts(self.files["1090"]))
+        self.assertIsNone(s.aircraft_counts("/nowhere/aircraft.json"))
+
+    def test_old_aircraft_set_no_range_record(self):
+        self.write("1090", 3600)
+        self.assertEqual(s.range_targets(self.dongles[0]), {})
+        self.write("1090", 1)
+        self.assertEqual(list(s.range_targets(self.dongles[0])), ["a1b2c3"])
+
+    def test_without_a_time_inside_the_files_own_time_counts(self):
+        self.write("1090", 0, now=None)
+        self.assertEqual(self.on_map(), ["1090"])
+        os.utime(self.files["1090"], (time.time() - 3600,) * 2)
+        self.assertEqual(self.on_map(), [])
+
+    def test_clock_set_back(self):
+        """The Pi's clock was wrong and has been corrected, and the decoder has stopped."""
+        self.write("1090", -3600)
+        self.assertEqual(self.on_map(), [])
+
+    def test_ages_for_the_map(self):
+        self.write("1090", 3600)
+        got = {x["src"]: x for x in s.map_sources()}
+        self.assertAlmostEqual(got["1090"]["age"], 3600, delta=2)
+        self.assertEqual(got["UAT"], {"src": "UAT", "ok": False, "age": None})      # no file at all
+        with mock.patch.object(s, "off_serials", lambda: {"2"}):                    # turned off on purpose
+            self.assertEqual([x["src"] for x in s.map_sources()], ["1090"])
+
+    def test_ships(self):
+        ais = {"serial": "3", "band": "162 MHz", "service": "ais-catcher", "aircraft_json": None}
+        with mock.patch.object(s, "DONGLES", [ais]), mock.patch.object(s, "map_ships", return_value=[]):
+            for ago, want in ((2, (True, 2)), (60, (False, 60))):
+                with mock.patch.dict(s._ships_cache, ok=time.time() - ago):
+                    self.assertEqual([(x["ok"], x["age"]) for x in s.map_sources()], [want])
+            with mock.patch.dict(s._ships_cache, ok=0.0):
+                self.assertEqual([(x["ok"], x["age"]) for x in s.map_sources()], [(False, None)])
+
+    def test_status_page_says_which_decoder_stopped(self):
+        self.write("1090", 3600)
+        self.write("UAT", 1)
+        now = time.time()
+        q = {"1": collections.deque([now]), "2": collections.deque([now])}
+        empty = {"1": collections.deque(), "2": collections.deque()}
+        usb = {x: {"usb_port": "1-1." + x, "serial": x} for x in ("1", "2")}
+        with mock.patch.object(s, "stamps", q), mock.patch.object(s, "up_stamps", empty), mock.patch.object(s, "down_stamps", empty), \
+                mock.patch.object(s, "last_msg", {"1": now, "2": now}), mock.patch.object(s, "usb_dongles", return_value=usb), \
+                mock.patch.object(s, "usb_list", return_value=[]), mock.patch.object(s, "service_state", return_value="active"):
+            one, two = s.status()["dongles"]
+        self.assertEqual((one["state"], one["label"], one["not_updating"]), ("amber", "DECODER NOT UPDATING", True))
+        self.assertNotIn("aircraft", one)
+        self.assertEqual((two["state"], two["label"], two["not_updating"], two["aircraft"]), ("green", "RECEIVING", False, 2))
+
+
+class Compression(unittest.TestCase):
+    def setUp(self):
+        self.server = s.ThreadingHTTPServer(("127.0.0.1", 0), s.Handler)
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def get(self, path, accept=None):
+        c = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=10)
+        self.addCleanup(c.close)
+        c.request("GET", path, headers={"Accept-Encoding": accept} if accept else {})
+        r = c.getresponse()
+        body = r.read()
+        self.assertEqual(int(r.headers["Content-Length"]), len(body))
+        return r, body
+
+    def test_only_when_asked_for_and_the_same_inside(self):
+        js = b"function f(){}\n" * 2000
+        with mock.patch.dict(s._symbols, {"mapdraw.js": js, "sym0.png": b"\x89PNG" * 1000}):
+            for accept in (None, "identity", "br", "gzip;q=0"):
+                with self.subTest(accept):
+                    r, body = self.get("/lib/mapdraw.js", accept)
+                    self.assertIsNone(r.headers["Content-Encoding"])
+                    self.assertEqual(body, js)
+            r, body = self.get("/lib/mapdraw.js", "gzip, deflate, br")
+            self.assertEqual((r.headers["Content-Encoding"], r.headers["Vary"]), ("gzip", "Accept-Encoding"))
+            self.assertEqual(gzip.decompress(body), js)
+            self.assertLess(len(body), len(js) / 2)
+            self.assertIsNone(self.get("/sym0.png", "gzip")[0].headers["Content-Encoding"])     # already compressed
+
+    def test_pages_and_live_data(self):
+        data = {"aircraft": [{"hex": "%06x" % n, "lat": 47.5} for n in range(200)]}
+        with mock.patch.object(s, "map_data", return_value=data):
+            r, body = self.get("/map.json", "gzip")
+            self.assertEqual(json.loads(gzip.decompress(body)), data)
+            self.assertEqual(r.headers["Cache-Control"], "no-store")
+            self.assertEqual(json.loads(self.get("/map.json")[1]), data)                       # as other apps ask
+        self.assertIn(b"</html>", gzip.decompress(self.get("/status", "gzip")[1]))
+
+
+class TimeZone(unittest.TestCase):
+    """The installer asks for a time zone only when the Pi is still on UTC."""
+
+    def check(self, now, *answers):
+        with open(os.path.join(os.path.dirname(os.path.abspath(s.__file__)), "install.sh")) as f:
+            func = re.search(r"^check_timezone\(\) \{\n.*?^\}\n", f.read(), re.M | re.S).group(0)
+        fake = r'''set -u
+ok() { echo "OK $*"; }; warn() { echo "WARN $*"; }; run() { "$@"; }
+ANSWERS=("$@"); N=0
+ask() { [ $N -lt ${#ANSWERS[@]} ] || { echo "ASKED TOO OFTEN"; exit 9; }; printf -v "$1" %s "${ANSWERS[$N]}"; N=$((N+1)); echo ASKED; }
+timedatectl() { case "$1" in
+  show) echo "$ZONE";; list-timezones) printf '%s\n' America/Los_Angeles America/New_York America/Port_of_Spain Asia/Tokyo Europe/Paris UTC;;
+  set-timezone) echo "SET $2";; esac; }
+'''
+        r = subprocess.run(["bash", "-c", fake + func + "check_timezone", "_"] + list(answers), env=dict(os.environ, ZONE=now),
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual((r.returncode, r.stderr), (0, ""), r.stdout)
+        return r.stdout.splitlines()
+
+    def test_a_pi_with_a_time_zone_is_not_asked(self):
+        for zone in ("America/Los_Angeles", "Europe/London"):
+            self.assertEqual(self.check(zone), ["OK Time zone: " + zone])
+
+    def test_utc_is_asked_about(self):
+        for now in ("UTC", "Etc/UTC", ""):
+            with self.subTest(now):
+                self.assertIn("SET America/Los_Angeles", self.check(now, "America/Los_Angeles"))
+
+    def test_city_or_capitals_are_enough(self):
+        for typed, want in (("los angeles", "America/Los_Angeles"), ("asia/tokyo", "Asia/Tokyo"), ("Paris", "Europe/Paris")):
+            with self.subTest(typed):
+                self.assertIn("SET " + want, self.check("UTC", typed))
+
+    def test_asks_again_until_it_is_clear(self):
+        out = self.check("UTC", "Kitsap", "America", "America/New_York")
+        self.assertEqual(out.count("ASKED"), 3)
+        self.assertEqual([x for x in out if x.startswith("SET")], ["SET America/New_York"])
+        self.assertIn("    America/Los_Angeles", out)
+
+    def test_blank_stays_on_utc(self):
+        self.assertFalse([x for x in self.check("Etc/UTC", "") if x.startswith("SET")])
+
+
+class AisCatcherPin(unittest.TestCase):
+    """Every install gets the same AIS-catcher, and only the expected files are run."""
+
+    def run_it(self, system, files_ok=True):
+        with open(os.path.join(os.path.dirname(os.path.abspath(s.__file__)), "install.sh")) as f:
+            text = f.read()
+        part = text[text.index("AIS_VERSION="):text.index("# ---- 0. checks")]
+        code, arch = system.split("_")
+        fake = r'''
+curl() { while [ $# -gt 0 ]; do case "$1" in -o) out=$2; shift;; http*) url=$1;; esac; shift; done; echo "GET $url"
+  case "$url" in *aiscatcher-install) printf 'url="https://github.com/jvde-github/AIS-catcher/releases/download/Edge/x"\necho "RUN $* $url"\n' > "$out";; *) echo deb > "$out";; esac; }
+sha256sum() { cat > /dev/null; %s; }
+dpkg() { echo %s; }
+VERSION_CODENAME=%s
+install_aiscatcher; echo "rc=$?"''' % ("true" if files_ok else "false", arch, code)
+        r = subprocess.run(["bash", "-c", "set -u\n" + part + fake], capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.stderr, "")
+        return r.stdout
+
+    def test_every_pi_gets_the_pinned_package(self):
+        for system in ("bookworm_arm64", "bookworm_armhf", "trixie_arm64", "trixie_armhf"):
+            with self.subTest(system):
+                out = self.run_it(system)
+                self.assertRegex(out, r"GET \S+/releases/download/v[\d.]+/ais-catcher_debian_%s\.deb" % system)
+                self.assertRegex(out, r"RUN -p -b v[\d.]+ file:///")
+                self.assertNotRegex(out, "/main/|Edge")
+                self.assertIn("rc=0", out)
+
+    def test_other_systems_build_the_same_version(self):
+        out = self.run_it("noble_amd64")
+        self.assertRegex(out, r"RUN -b v[\d.]+ ")
+        self.assertIn("rc=0", out)
+
+    def test_a_file_that_is_not_the_expected_one_is_never_run(self):
+        out = self.run_it("bookworm_arm64", files_ok=False)
+        self.assertNotIn("RUN", out)
+        self.assertIn("rc=1", out)
 
 
 class Version(unittest.TestCase):

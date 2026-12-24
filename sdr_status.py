@@ -14,7 +14,9 @@ import csv
 import ctypes
 import ctypes.util
 import fcntl
+import functools
 import glob
+import gzip
 import hashlib
 import html
 import importlib.util
@@ -36,7 +38,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = 8095
-VERSION = "2.9.5"
+VERSION = "2.10.0"
 
 # One entry per dongle, matched by the serial number written to its EEPROM.
 # The installer writes /opt/sdr-status/dongles.json; these are the defaults.
@@ -500,13 +502,37 @@ def service_state(name):
     return "not running"
 
 
+# dump1090-fa and skyaware978 both rewrite aircraft.json every second, even with nothing in range.
+# One this old means the decoder has stopped, and its aircraft aren't where it says any more.
+AIRCRAFT_STALE = 30
+
+
+def aircraft_file(path, now=None):
+    """A decoder's aircraft.json as (data, age in seconds, fresh). An old file's data is never used:
+    it comes back as {}. The age is None if there's no file, or nothing says when it was written."""
+    j = _load_json(path)
+    if not isinstance(j, dict):
+        return {}, None, False
+    written = j.get("now")
+    if isinstance(written, bool) or not isinstance(written, (int, float)):
+        try:
+            written = os.path.getmtime(path)
+        except OSError:
+            return j, None, True
+    age = (now or time.time()) - written
+    # Far in the future is no better: the Pi's clock was set back and nothing has written the file since.
+    if abs(age) > AIRCRAFT_STALE:
+        return {}, max(0, round(age)), False
+    return j, max(0, round(age)), True
+
+
 def aircraft_counts(path):
-    try:
-        with open(path) as f:
-            ac = json.load(f).get("aircraft", [])
-        return len(ac), sum(1 for a in ac if "lat" in a)
-    except Exception:
+    """(aircraft, aircraft with a position), or None if the decoder isn't keeping its list up to date."""
+    j, _, fresh = aircraft_file(path)
+    ac = j.get("aircraft")
+    if not fresh or not isinstance(ac, list):
         return None
+    return len(ac), sum(1 for a in ac if "lat" in a)
 
 
 def status():
@@ -531,12 +557,18 @@ def status():
         u = usb.get(s)
         svc = service_state(d["service"])
         age = round(now - last) if last else None
+        data_age, stopped = None, False
+        if d.get("aircraft_json"):
+            _, data_age, fresh = aircraft_file(d["aircraft_json"])
+            stopped = data_age is not None and not fresh
         if not u and s in off:
             state, label = "amber", "USB PORT TURNED OFF"
         elif not u:
             state, label = "red", "UNPLUGGED"
         elif svc != "active":
             state, label = "amber", "PLUGGED IN - service " + svc
+        elif stopped:
+            state, label = "amber", "DECODER NOT UPDATING"
         elif age is not None and age <= d["quiet_after"]:
             state, label = "green", "RECEIVING"
         else:
@@ -544,7 +576,8 @@ def status():
         card = {"name": d["name"], "band": d["band"], "serial": s,
                 "state": state, "label": label, "service": d["service"],
                 "service_state": svc, "usb_port": u["usb_port"] if u else None,
-                "per_min": per_min, "per_10s": per_10s, "last_age": age, "port_off": not u and s in off}
+                "per_min": per_min, "per_10s": per_10s, "last_age": age, "port_off": not u and s in off,
+                "data_age": data_age, "not_updating": stopped}
         if is_uat(d):
             card["uplinks_per_min"], card["downlinks_per_min"] = up_min, down_min
         if d["service"] == APRS_SERVICE:
@@ -647,7 +680,7 @@ def map_aircraft():
         path = d.get("aircraft_json")
         if not path:
             continue
-        j = _load_json(path) or {}
+        j = aircraft_file(path)[0]
         src = "UAT" if is_uat(d) else "1090"
         for a in j.get("aircraft", []):
             if "lat" not in a or "lon" not in a or a.get("seen_pos", 0) > 60:
@@ -761,11 +794,29 @@ def map_page():
     return page(MAP_PAGE, "map", __CENTER__=centre, __CENTRED__=centred)
 
 
+def map_sources():
+    """How old each decoder's data is. "ok" is False if it has stopped keeping its list up to date."""
+    out, off = [], off_serials()
+    for d in DONGLES:
+        if d["serial"] in off:              # turned off on the Status page: nothing is expected
+            continue
+        if d.get("aircraft_json"):
+            _, age, ok = aircraft_file(d["aircraft_json"])
+            out.append({"src": "UAT" if is_uat(d) else "1090", "ok": ok, "age": age})
+        elif d.get("service") == "ais-catcher":
+            map_ships()                     # looks again if it's been 5 seconds
+            got = _ships_cache["ok"]
+            age = max(0, round(time.time() - got)) if got else None
+            out.append({"src": "AIS", "ok": age is not None and age <= AIRCRAFT_STALE, "age": age})
+    return out
+
+
 def map_data():
     data = {"time": time.strftime("%H:%M:%S"), "host": socket.gethostname(),
             "station": get_station(), "aircraft": map_aircraft(), "ships": map_ships(),
             "aprs": map_aprs(), "aprs_on": any(d["service"] == APRS_SERVICE for d in DONGLES),
-            "drones": map_drones(), "drones_on": drones_installed(), "cache": cache_info()}
+            "drones": map_drones(), "drones_on": drones_installed(), "cache": cache_info(),
+            "sources": map_sources()}
     # The Pi's clock in ms. CommsUnit takes each drone's "ts" from it to get the position's age,
     # so it's read last: no drone's "ts" can be later than this one.
     data["ts"] = int(time.time() * 1000)
@@ -793,12 +844,12 @@ def distance_nm(lat1, lon1, lat2, lon2):
     return 2 * 3440.065 * math.asin(min(1, math.sqrt(h))), math.degrees(brg) % 360
 
 
-def range_targets(d):
+def range_targets(d, now=None):
     """{id: (lat, lon, name, t)} for what this radio is hearing directly, right now.
     t is when the position was heard, or None if the decoder doesn't say."""
     out = {}
     if d.get("aircraft_json"):
-        j = _load_json(d["aircraft_json"]) or {}
+        j = aircraft_file(d["aircraft_json"], now)[0]
         for a in j.get("aircraft", []):
             # Leave out positions this radio didn't hear from the aircraft itself: worked out
             # by a network (MLAT) or repeated by a ground station (TIS-B, ADS-R).
@@ -844,7 +895,7 @@ def range_sample(d, st, now=None):
     now = now or time.time()
     r = _range.setdefault(d["serial"], {"now": None, "mins": collections.deque(), "day": "", "today": None, "prev": {}})
     best, prev = None, r["prev"]
-    for key, (lat, lon, name, t) in range_targets(d).items():
+    for key, (lat, lon, name, t) in range_targets(d, now).items():
         try:
             lat, lon = float(lat), float(lon)
             nm, brg = distance_nm(st["lat"], st["lon"], lat, lon)
@@ -1154,7 +1205,7 @@ window.shBar = function(j) {
   const m = document.getElementById('meta'); if (m) m.textContent = j.host + ' · ' + j.time;
   const ub = document.getElementById('updb'); ub.hidden = !j.update; if (j.update) ub.textContent = 'Update ' + j.update;
   document.getElementById('chips').innerHTML = j.dongles.map(d =>
-    `<a class="chip ${esc(d.state)}" href="/status#r-${esc(d.serial)}" title="${esc(d.name + ' · ' + d.band + ': ' + d.label)}"><i></i>${esc(SHORT[d.service] || d.name)}<span>${d.port_off ? 'off' : d.state === 'red' ? 'unplugged' : d.state === 'amber' ? 'quiet' : rate(d.per_min)}</span></a>`).join('')
+    `<a class="chip ${esc(d.state)}" href="/status#r-${esc(d.serial)}" title="${esc(d.name + ' · ' + d.band + ': ' + d.label)}"><i></i>${esc(SHORT[d.service] || d.name)}<span>${d.port_off ? 'off' : d.state === 'red' ? 'unplugged' : d.not_updating && d.state === 'amber' ? 'not updating' : d.state === 'amber' ? 'quiet' : rate(d.per_min)}</span></a>`).join('')
     + (j.drones ? `<a class="chip ${esc(j.drones.state)}" href="/status#r-drones" title="${esc('Drones: ' + j.drones.label)}"><i></i>DRONE<span>${j.drones.state === 'red' ? 'unplugged' : j.drones.state === 'amber' ? 'not ready' : j.drones.count + ' heard'}</span></a>` : '');
 };
 async function poll() {
@@ -3307,6 +3358,7 @@ function renderStatus(){
   let extra='';
   if(d.uplinks_per_min!==undefined) extra+=`<div class="row"><span>Ground stations (last min)</span><span>${d.uplinks_per_min} msgs</span></div><div class="row"><span>Aircraft msgs (last min)</span><span>${d.downlinks_per_min} msgs</span></div>`;
   if(d.aircraft!==undefined) extra+=`<div class="row"><span>Aircraft (with position)</span><span>${d.aircraft} (${d.with_pos})</span></div>`;
+  if(d.not_updating) extra+=`<div class="row"><span>Aircraft list</span><span>last updated ${ago(d.data_age)}</span></div>`;
   if(d.stations!==undefined) extra+=`<div class="row"><span>Stations heard (last hour)</span><span>${d.stations}</span></div>`;
   if(d.range){
    const what = d.service==='ais-catcher' ? 'ship' : 'aircraft';
@@ -3556,7 +3608,12 @@ border-radius:12px;padding:10px 14px;font-size:14px;min-width:190px;box-shadow:0
 #legend label{display:flex;align-items:center;gap:8px;padding:4px 0;cursor:pointer}
 #legend .n{margin-left:auto;font-variant-numeric:tabular-nums;color:var(--dim)}
 .sw{width:12px;height:12px;border-radius:3px;display:inline-block}
-#err{display:none;position:absolute;z-index:1001;left:60px;top:70px;padding:10px;border-radius:8px;background:var(--red);color:#fff;font-weight:700}
+#err{display:none;position:absolute;z-index:1001;left:60px;right:10px;width:fit-content;padding:10px 14px;border-radius:8px;background:var(--red);color:#fff;font-weight:700}
+#err.part{background:#8a5a00}
+/* Lost contact: what's on the map is where things were, not where they are. */
+#mapBox.old .leaflet-marker-pane{opacity:.4;filter:grayscale(1)}
+#mapBox.old *{animation:none!important}
+#ages .bad{color:#ffb84d;font-weight:700}
 .leaflet-popup-content-wrapper,.leaflet-popup-tip{background:var(--card);color:var(--txt)}
 .leaflet-popup-content{margin:10px 14px;font-size:14px;line-height:1.45}
 .pt{font-size:16px;font-weight:700}.pd{color:var(--dim)}
@@ -3581,7 +3638,7 @@ color:var(--txt);text-shadow:0 0 3px #000,0 0 3px #000}
 __BAR__
 <div id="emerg" role="alert"></div>
 <div id="mapBox"></div>
-<div id="err">Lost contact with the Pi - retrying...</div>
+<div id="err" role="status"></div>
 <div id="legend">
  <label><input type="checkbox" id="t1090" checked><span class="sw" style="background:var(--adsb)"></span>Aircraft 1090<span class="n" id="n1090">0</span></label>
  <label><input type="checkbox" id="tuat" checked><span class="sw" style="background:var(--uat)"></span>Aircraft UAT 978<span class="n" id="nuat">0</span></label>
@@ -3591,6 +3648,7 @@ __BAR__
  <label id="ldrone" hidden><input type="checkbox" id="tdrone" checked><span class="sw" style="background:var(--drone)"></span>Drones<span class="n" id="ndrone">0</span></label>
  <label><input type="checkbox" id="tlbl" checked>Labels</label>
  <label id="llight" hidden><input type="checkbox" id="tlight" checked>Lights and motion</label>
+ <div id="ages" class="cachel"></div>
  <div id="cache" class="cachel"></div>
 </div>
 <script>
@@ -3815,12 +3873,36 @@ function render(j) {
     ? `Map saved on Pi: ${c.tiles.toLocaleString()} tiles, ${c.mb} MB`
     : 'Map not saved on Pi (cache folder not writable)';
 }
-async function tick() {
-  try { const r = await fetch('map.json', {cache:'no-store'});
-    render(await r.json()); document.getElementById('err').style.display = 'none'; }
-  catch(e) { document.getElementById('err').style.display = 'block'; }
+// How old the data is. Counted here every second, so it keeps growing when nothing arrives.
+const LOST = 10;             // seconds without an update before the map says so
+const SRC = {'1090':['Aircraft 1090', 'decoder'], UAT:['Aircraft UAT 978', 'decoder'], AIS:['Ships', 'AIS-catcher']};
+const opened = performance.now();
+let got = null, busy = false, saidErr = '';
+const span = s => s < 90 ? Math.round(s) + ' s' : s < 5400 ? Math.round(s / 60) + ' min' : s < 172800 ? Math.round(s / 3600) + ' h' : Math.round(s / 86400) + ' days';
+function ages() {
+  const since = (performance.now() - (got ?? opened)) / 1000, lost = since > LOST, src = last && last.sources || [];
+  const lines = lost ? [got === null ? "Can't reach the Pi - retrying..." : `Lost contact with the Pi. This is where things were ${span(since)} ago.`]
+    : src.filter(s => !s.ok).map(s => `${SRC[s.src][0]}: ${SRC[s.src][1]} not updating` + (s.age === null ? '' : ` (last data ${span(s.age + since)} ago)`));
+  const box = document.getElementById('err'), text = lines.join('\n');
+  if (text !== saidErr) { box.innerHTML = lines.map(l => `<div>${esc(l)}</div>`).join(''); saidErr = text; }
+  box.style.top = mapBox.offsetTop + 12 + 'px';       // below the bar, which is taller on a phone
+  box.style.display = lines.length ? 'block' : 'none'; box.className = lost ? '' : 'part';
+  mapBox.classList.toggle('old', lost && got !== null);
+  document.getElementById('ages').innerHTML = src.length ? 'Data age: ' + src.map(s =>
+    `<span class="${s.ok && !lost ? '' : 'bad'}">${s.src === 'UAT' ? '978' : esc(s.src)} ${s.age === null ? 'none' : span(s.age + since)}</span>`).join(' · ') : '';
 }
-tick(); setInterval(tick, 2000);
+async function tick() {
+  if (busy) return;
+  busy = true;
+  const stop = new AbortController(), t = setTimeout(() => stop.abort(), 8000);     // a Pi that hangs isn't answering
+  try { const r = await fetch('map.json', {cache:'no-store', signal:stop.signal});
+    if (!r.ok) throw new Error(r.status);
+    const j = await r.json(); got = performance.now(); render(j); }
+  catch(e) {}
+  clearTimeout(t); busy = false; ages();
+}
+tick(); setInterval(tick, 2000); setInterval(ages, 1000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) tick(); });
 </script>
 __BAR_JS__
 </body></html>"""
@@ -4060,7 +4142,46 @@ def host_allowed(header):
     return host in [x.split("#")[0].strip().lower() for x in read(HOSTS_FILE).splitlines()]
 
 
+GZIP_MIN = 1000               # smaller replies aren't worth compressing
+
+
+@functools.lru_cache(maxsize=16)
+def gzip_kept(body):
+    """Scripts and styles stay the same, so each is only compressed once."""
+    return gzip.compress(body, 9, mtime=0)
+
+
+def accepts_gzip(header):
+    """True if an Accept-Encoding header allows gzip ("gzip;q=0" says no)."""
+    for part in (header or "").lower().split(","):
+        name, _, q = part.partition(";")
+        if name.strip() in ("gzip", "x-gzip"):
+            return not re.fullmatch(r"\s*q\s*=\s*0(\.0*)?\s*", q)
+    return False
+
+
 class Handler(BaseHTTPRequestHandler):
+    def reply(self, body, ctype, cache="no-store", code=200):
+        """Send a whole reply, compressed if the browser or app says it can read that."""
+        packed = False
+        if ctype != "image/png" and len(body) >= GZIP_MIN:
+            if accepts_gzip(self.headers.get("Accept-Encoding")):
+                # Live data changes every time, so compress it lightly: quick, and nearly as small.
+                body, packed = gzip_kept(body) if cache != "no-store" else gzip.compress(body, 4, mtime=0), True
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Cache-Control", cache)
+        if ctype != "image/png":
+            self.send_header("Vary", "Accept-Encoding")
+        if packed:
+            self.send_header("Content-Encoding", "gzip")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except ConnectionError:         # the browser gave up waiting; nothing is wrong here
+            self.close_connection = True
+
     def refused(self):
         if host_allowed(self.headers.get("Host")):
             return False
@@ -4108,12 +4229,7 @@ class Handler(BaseHTTPRequestHandler):
             ctype = "text/html; charset=utf-8"
         elif self.path.split("?")[0] in ("/favicon.svg", "/logo.svg"):
             body = (ICON_SVG if self.path.startswith("/favicon") else LOGO_SVG).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "image/svg+xml")
-            self.send_header("Cache-Control", "max-age=86400")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            self.reply(body, "image/svg+xml", "max-age=86400")
             return
         elif self.path.startswith("/tiles/"):
             self.send_tile()
@@ -4125,12 +4241,7 @@ class Handler(BaseHTTPRequestHandler):
             if body is None:
                 self.send_error(503, "Map software not cached yet and the Pi can't reach the internet")
                 return
-            self.send_response(200)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Cache-Control", "max-age=86400")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            self.reply(body, ctype, "max-age=86400")
             return
         elif self.path.startswith("/view/"):
             view = frame_page(self.path.split("?")[0][len("/view/"):].strip("/"))
@@ -4145,12 +4256,7 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.send_error(404)
             return
-        self.send_response(200)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        self.reply(body, ctype)
 
     def do_POST(self):
         if self.refused():
@@ -4221,12 +4327,7 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 code, msg = 400, "Unknown request"
         body = json.dumps({"ok": code == 200, "message": msg}).encode()
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        self.reply(body, "application/json", code=code)
 
     def send_tile(self):
         try:
@@ -4241,12 +4342,7 @@ class Handler(BaseHTTPRequestHandler):
         if data is None:
             self.send_error(504, "Tile not cached and the Pi can't reach OpenStreetMap")
             return
-        self.send_response(200)
-        self.send_header("Content-Type", "image/png")
-        self.send_header("Cache-Control", "max-age=604800")
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        self.reply(data, "image/png", "max-age=604800")
 
     def log_message(self, *args):
         pass

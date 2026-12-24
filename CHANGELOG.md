@@ -2,6 +2,17 @@
 
 All notable changes to Pi SkyHarbor Feeder (formerly pi-sdr-feeder). Newest first.
 
+## 2.10.0 — 2026-12-24
+
+- **Old aircraft no longer show as current.** If a decoder stopped, the map kept showing the last aircraft it heard, for hours. Now, when a decoder's list is more than 30 seconds old, its aircraft come off the map and it says **decoder not updating**. The Status page says so too, and leaves out the old counts. 1090 and UAT are checked separately, and old aircraft no longer count toward the range records.
+- **The map shows how old its data is,** for each receiver, at the bottom of the legend.
+- **It's obvious when updates stop.** If the map hears nothing from the Pi for 10 seconds, everything on it turns gray and it says how long ago things were there. On a phone, the old message was hidden behind the top bar.
+- **Pages, scripts and map data are compressed** when the browser or app can read that. The map's drawing code goes from 92 KB to 28 KB, which helps most on a slow connection.
+- **New installs all get the same AIS-catcher, v0.70,** and the installer checks that it's exactly the expected file. Before, it installed whatever test build was newest that day. A Pi that already has AIS-catcher keeps the one it has.
+- **The installer checks the Pi's time zone.** If it's still on UTC, it offers to set it, because "Farthest today" and the watchdog log go by the Pi's clock. To fix a Pi you've already set up, run `sudo timedatectl set-timezone America/Los_Angeles` (with your own zone), then `sudo systemctl restart sdr-status`.
+- In `map.json` there's a new `sources` list, and in `status.json` each radio has `data_age` and `not_updating`. Nothing was renamed or removed.
+- Tested with simulated decoders and radios in a desktop browser. AIS-catcher's install was tested on a PC, not on a Pi.
+
 ## 2.9.5 — 2026-12-24
 
 - **The GitHub repository is now `WA7JH/pi-skyharbor`** (it was `pi-skyharbor-feeder`). The installer, updates and links use the new name. The old one still forwards, so a Pi on an earlier version can update as usual. The project is still called Pi SkyHarbor Feeder.

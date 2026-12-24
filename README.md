@@ -64,7 +64,7 @@ sudo bash install.sh
 
 Then answer the questions. The installer:
 
-- asks for your location, antenna height, and which networks you want
+- asks for your location, antenna height, and which networks you want (and your time zone, if the Pi is still on UTC)
 - **labels your dongles**: plug them all in at once (a powered USB hub is fine, and it doesn't matter if they share a serial number). It asks you to unplug the one for each job so it knows which is which, and writes a permanent ID into each, so the software always uses the right radio whichever USB port it's in
 - installs each network's **official** software and connects them all to one decoder
 - prints a summary with every link and ID you need, and saves it to `/root/pi-sdr-feeder-summary.txt`
@@ -195,6 +195,8 @@ The symbols are [CommsUnit](https://github.com/WA7JH/commsunit)'s. Turn off **Li
 
 Tap any plane or ship for details and links to ADS-B Exchange, FlightAware or MarineTraffic. The checkboxes hide or show each kind, and your phone remembers your choice. The map only reads what your decoders already publish, so it doesn't change anything you feed.
 
+**How old is it?** The bottom of the legend shows the age of each receiver's data, normally a second or two. If a decoder stops for more than 30 seconds, its aircraft come off the map and a message says which one. If the map loses contact with the Pi, everything turns gray and it says how long ago things were there.
+
 **The map works without internet.** The Pi saves the map software and every piece of background map anyone looks at (in `/var/cache/sdr-status`, up to 500 MB, oldest removed first). After an area has been viewed once, it shows up even if your internet is down, and phones only need to reach the Pi. The legend shows how much is saved. Saved map pieces are refreshed after 30 days when the internet is available.
 
 ---
@@ -209,6 +211,8 @@ Running the installer again is safe. It offers your previous answers as defaults
 |---|---|
 | The installer finds fewer dongles than you plugged in | Check the USB cables and the hub's power supply, then press Enter to look again. |
 | A dongle still shows its old serial | It hasn't lost power. On a powered hub, unplug the hub from the Pi and from its own power for 5 seconds. |
+| **Decoder not updating** on the map or a status card | That decoder has stopped, so its aircraft are left off the map. Press **Restart** on its card on the Status page. |
+| "Farthest today" starts over at an odd hour, or log times are off | The Pi is in the wrong time zone. Run `sudo timedatectl set-timezone America/Los_Angeles` (with your own zone), then `sudo systemctl restart sdr-status`. |
 | Radios keep dropping and coming back | See the Watchdog section of the Status page for when. Several radios dropping at once usually means USB power: use a powered USB hub, and check the coax and LNA of the radio that drops first. |
 | A card on the status page stays red | That dongle isn't detected. Reseat the USB cable or try another port. A powered USB hub helps on a Pi 3. |
 | Amber "no signal" for aircraft | Check the antenna connection. Aircraft are almost always in range, so this usually means a cable or antenna problem. |

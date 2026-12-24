@@ -19,5 +19,6 @@ This repo is public. It owns the **Raspberry Pi feeder**: the installer, radio s
 ## Releases
 
 - The version number is in two places that must match: `SKYHARBOR_VERSION` in `install.sh` and `VERSION` in `sdr_status.py`.
-- For each update, add an entry at the top of `CHANGELOG.md`, push to GitHub, and give Jamie a local download.
+- Every bug fix comes with a test that fails without the fix. Run `python3 -m unittest discover tests` before pushing.
+- For each update, add an entry at the top of `CHANGELOG.md` and push to GitHub. Say in it what was only tested with simulated radios. Jamie gets the code from GitHub, so don't make zip files.
 - Assume the Pi may be hard to reach. Avoid changes that could leave one needing hands-on recovery, and say so if a step carries that risk.
