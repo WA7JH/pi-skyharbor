@@ -201,7 +201,7 @@ Tap any plane or ship for details and links to ADS-B Exchange, FlightAware or Ma
 
 ## Running it again
 
-Running the installer again is safe. It offers your previous answers as defaults, re-applies settings, and skips anything already done. Use it to add a network later, add your aiscatcher.org key, or change your location.
+Running the installer again is safe. It offers your previous answers as defaults, re-applies settings, and skips anything already done. Use it to add a network later, add your aiscatcher.org key, or change your location. Radios you added later, such as UAT or APRS, stay as they are. FlightAware keeps your location on its website, so change it there too.
 
 ## Troubleshooting
 
@@ -213,7 +213,12 @@ Running the installer again is safe. It offers your previous answers as defaults
 | A card on the status page stays red | That dongle isn't detected. Reseat the USB cable or try another port. A powered USB hub helps on a Pi 3. |
 | Amber "no signal" for aircraft | Check the antenna connection. Aircraft are almost always in range, so this usually means a cable or antenna problem. |
 | Amber "no signal" for ships | Normal if you're far from water or it's quiet. AIS traffic comes in bursts. |
+| "Unknown name for this Pi" | SkyHarbor answers only to the Pi's IP address and home network names such as `raspberrypi.local`, so web sites can't use it through your browser. Use the IP address, or add your own name on a line of its own to `/etc/skyharbor/hosts`. |
 | Something else | The full install log is in `/var/log/pi-sdr-feeder.log`. Check a service with `systemctl status dump1090-fa` (or `fr24feed`, `piaware`, `adsbexchange-feed`, `ais-catcher`, `sdr-status`). |
+
+## Report a problem or ask for a feature
+
+[Fill in a form on GitHub](https://github.com/WA7JH/pi-skyharbor-feeder/issues/new/choose). You need a free GitHub account. **Reports are public,** so leave out your location, sharing keys, feeder IDs, ntfy topic and IP addresses.
 
 ## Good to know
 

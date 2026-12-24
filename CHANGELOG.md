@@ -2,6 +2,16 @@
 
 All notable changes to Pi SkyHarbor Feeder (formerly pi-sdr-feeder). Newest first.
 
+## 2.9.4 — 2026-12-24
+
+- **Running the installer again no longer drops UAT and APRS.** It used to rebuild the list of radios with only 1090 and AIS, so the others lost their status cards and the watchdog stopped looking after them. If that happened to you, open **Radio setup** and give the dongle its job again.
+- **A new location now reaches ADS-B Exchange.** Run the installer again and it updates the latitude, longitude and height there too, then restarts that feeder. Its other settings aren't touched.
+- **A station name with an apostrophe, like O'Brien, no longer breaks the saved answers.**
+- **Web sites can no longer use SkyHarbor through your browser.** SkyHarbor now answers only to the Pi's IP address and home network names such as `raspberrypi.local`. **If you open it by a domain name of your own,** for example through a proxy, you'll see "Unknown name for this Pi". Use the IP address, or add the name on a line of its own to `/etc/skyharbor/hosts`.
+- **New on GitHub:** forms to report a problem or ask for a feature, and SkyHarbor's tests now run on every change.
+- Nothing changed in `status.json` or `map.json`, the ports or the SDR serial numbers.
+- Tested with simulated radios and settings only.
+
 ## 2.9.3 — 2026-12-23
 
 - **Updated the map's drawing code to CommsUnit 3.59.1's.** The map should look the same. The new code only adds support for a ship type picked by hand in CommsUnit, which SkyHarbor doesn't send.

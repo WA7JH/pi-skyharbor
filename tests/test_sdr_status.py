@@ -1,15 +1,19 @@
-"""Tests for the watchdog and the range records. Run: python3 -m unittest discover tests
+"""SkyHarbor's tests. Run: python3 -m unittest discover tests
 
 Nothing here touches real USB hubs, services or the network.
 """
 import collections
 import hashlib
+import http.client
 import io
 import json
 import os
+import re
 import shutil
+import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -793,6 +797,182 @@ class DroneList(unittest.TestCase):
         d = self.drones()
         self.assertEqual((d["pilot"], d["op"]), (None, ""))
         self.assertEqual(self.drones(pilots=True)["op"], "OP1")
+
+
+class HostNames(unittest.TestCase):
+    """Only names from the home network are accepted, so a web site can't use the pages (DNS rebinding)."""
+
+    def allowed(self, header, files=None):
+        with mock.patch.object(s, "read", lambda p: (files or {}).get(p, "")), \
+                mock.patch.object(s.socket, "gethostname", return_value="MyPi"):
+            return s.host_allowed(header)
+
+    def test_everyday_addresses_work(self):
+        for h in ("192.168.1.20:8095", "192.168.1.20", "127.0.0.1:8095", "[fe80::1]:8095", "[::1]", "localhost:8095",
+                  "raspberrypi:8095", "raspberrypi.local:8095", "RaspberryPi.Local.", "pi.lan", "pi.home.arpa",
+                  "pi.tail1234.ts.net:8095", None, ""):
+            with self.subTest(h):
+                self.assertTrue(self.allowed(h))
+
+    def test_web_sites_are_refused(self):
+        for h in ("evil.example:8095", "mypi.evil.example", "192.168.1.20.evil.example", "local.evil.example",
+                  "evil.example.", "evillan.com"):
+            with self.subTest(h):
+                self.assertFalse(self.allowed(h))
+
+    def test_the_pi_in_the_routers_domain(self):
+        files = {"/etc/resolv.conf": "nameserver 192.168.178.1\nsearch fritz.box\n"}
+        self.assertTrue(self.allowed("mypi.fritz.box:8095", files))
+        self.assertFalse(self.allowed("other.fritz.box:8095", files))
+        self.assertFalse(self.allowed("mypi.evil.example", files))
+
+    def test_names_added_by_the_owner(self):
+        files = {s.HOSTS_FILE: "# mine\nRadar.example.org   # proxy\n"}
+        self.assertTrue(self.allowed("radar.example.org", files))
+        self.assertFalse(self.allowed("example.org", files))
+
+    def test_the_server_refuses_before_doing_anything(self):
+        server = s.ThreadingHTTPServer(("127.0.0.1", 0), s.Handler)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+
+        def ask(method, path, host):
+            c = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=10)
+            self.addCleanup(c.close)
+            c.request(method, path, body="{}" if method == "POST" else None,
+                      headers={"Host": host, "Origin": "http://" + host, "X-SkyHarbor": "restart"})
+            r = c.getresponse()
+            return r.status, r.read().decode()
+        with mock.patch.object(s, "request_restart", return_value=(200, "ok")) as restart:
+            self.assertEqual(ask("POST", "/restart", "evil.example:8095")[0], 403)
+            restart.assert_not_called()
+            self.assertEqual(ask("POST", "/restart", "127.0.0.1:8095")[0], 200)
+            restart.assert_called_once()
+        code, body = ask("GET", "/map.json", "evil.example:8095")
+        self.assertEqual(code, 403)
+        self.assertIn(s.HOSTS_FILE, body)       # says how to allow it
+        self.assertEqual(ask("GET", "/logo.svg", "raspberrypi.local:8095")[0], 200)
+
+
+class Installer(unittest.TestCase):
+    """What running the installer again does to a Pi that's already set up."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name
+        self.dongles, self.adsbx = os.path.join(tmp.name, "dongles.json"), os.path.join(tmp.name, "adsbexchange")
+        for name, path in (("DONGLES_FILE", self.dongles), ("ADSBX_CONF", self.adsbx)):
+            p = mock.patch.object(s, name, path)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def radios(self, before, jobs):
+        if before is not None:
+            with open(self.dongles, "w") as f:
+                f.write(before if isinstance(before, str) else json.dumps(before))
+        s.set_radios(jobs)
+        with open(self.dongles) as f:
+            return json.load(f)
+
+    def test_first_install(self):
+        self.assertEqual([d["service"] for d in self.radios(None, ["1090", "ais"])], ["dump1090-fa", "ais-catcher"])
+
+    def test_radios_added_later_stay(self):
+        every = [dict(j["entry"]) for j in s.JOBS]
+        self.assertEqual(self.radios(every, ["1090", "ais"]), every)
+
+    def test_changed_settings_stay_but_the_serial_is_the_one_just_written(self):
+        mine = dict(s.JOBS[0]["entry"], quiet_after=99, serial="SKY00001")
+        got = self.radios([mine], ["1090"])
+        self.assertEqual((got[0]["quiet_after"], got[0]["serial"]), (99, "00001090"))
+
+    def test_a_radio_turned_down_goes(self):
+        every = [dict(j["entry"]) for j in s.JOBS]
+        self.assertEqual([d["service"] for d in self.radios(every, ["1090"])],
+                         ["dump1090-fa", "dump978-fa", s.APRS_SERVICE])
+
+    def test_damaged_list_is_replaced(self):
+        for bad in ("{oops", "null", '[1, "x", {}]'):
+            with self.subTest(bad):
+                self.assertEqual([d["service"] for d in self.radios(bad, ["1090"])], ["dump1090-fa"])
+
+    ADSBX = 'INPUT="127.0.0.1:30005"\nUSER="My-Pi"\n\nLATITUDE="47.5"\nLONGITUDE="-122.5"\n\nALTITUDE="%s"\nPRIVACY=""\n'
+
+    def adsbx_after(self, alt, *new):
+        with open(self.adsbx, "w") as f:
+            f.write(self.ADSBX % alt)
+        changed = s.set_adsbx_location(*new)
+        with open(self.adsbx) as f:
+            return changed, f.read()
+
+    def test_adsbx_gets_a_new_location_and_nothing_else_changes(self):
+        changed, text = self.adsbx_after("350ft", "47.6272", "-122.6193", "400")
+        self.assertTrue(changed)
+        self.assertEqual(text, (self.ADSBX % "400ft").replace('"47.5"', '"47.6272"').replace('"-122.5"', '"-122.6193"'))
+
+    def test_adsbx_same_location_is_left_alone(self):
+        for alt in ("350ft", "106.68m", "106.68"):     # the same height, however it was typed
+            with self.subTest(alt):
+                self.assertEqual(self.adsbx_after(alt, "47.50", "-122.5", "350"), (False, self.ADSBX % alt))
+
+    def test_adsbx_settings_it_does_not_know_are_not_touched(self):
+        with open(self.adsbx, "w") as f:
+            f.write("SOMETHING=1\n")
+        with self.assertRaises(ValueError):
+            s.set_adsbx_location("47.6", "-122.6", "350")
+        with open(self.adsbx) as f:
+            self.assertEqual(f.read(), "SOMETHING=1\n")
+
+    @unittest.skipUnless(shutil.which("bash"), "needs bash")
+    def test_answers_survive_quotes(self):
+        with open(os.path.join(os.path.dirname(os.path.abspath(s.__file__)), "install.sh")) as f:
+            save = re.search(r"^save_answers\(\) \{\n.*?^\}\n", f.read(), re.M | re.S).group(0)
+        for name in ("O'Brien", 'a"b', "$(touch pwned)", "`id`", "back\\slash", "Zoë"):
+            with self.subTest(name):
+                r = subprocess.run(["bash", "-c", "set -u\n" + save + 'NAME=$1\nLAT=47.6\nSTATE=./answers\nsave_answers\n'
+                                    'unset NAME LAT\n. ./answers\nprintf "%s|%s|%s" "$NAME" "$LAT" "$FR24_KEY"', "_", name],
+                                   cwd=self.dir, capture_output=True, text=True)
+                self.assertEqual((r.stdout, r.stderr), (name + "|47.6|", ""))
+                self.assertEqual(os.stat(os.path.join(self.dir, "answers")).st_mode & 0o777, 0o600)
+        self.assertNotIn("pwned", os.listdir(self.dir))
+
+
+class Update(unittest.TestCase):
+    """install_update(): the new version stays only if it comes up."""
+
+    def update(self, new, running):
+        with tempfile.TemporaryDirectory() as tmp:
+            installed = os.path.join(tmp, "sdr_status.py")
+            with open(installed, "w") as f:
+                f.write("old")
+
+            def urlopen(req, timeout=None):
+                if isinstance(req, str):             # asking the page which version is running
+                    return io.BytesIO(json.dumps({"version": running}).encode())
+                return io.BytesIO(new.encode())
+            with mock.patch.object(s, "INSTALLED_FILE", installed), mock.patch.object(s, "update_src", return_value="https://x/"), \
+                    mock.patch.object(s.urllib.request, "urlopen", urlopen), mock.patch.object(s.time, "sleep"), \
+                    mock.patch("builtins.print"), \
+                    mock.patch.object(s.subprocess, "run", return_value=mock.Mock(returncode=0, stderr="")):
+                try:
+                    s.install_update()
+                except SyntaxError:
+                    pass
+            with open(installed) as f:
+                return f.read()
+
+    def test_a_good_version_stays(self):
+        new = 'VERSION = "99.0.0"\n'
+        self.assertEqual(self.update(new, "99.0.0"), new)
+
+    def test_the_old_one_comes_back_if_the_new_one_does_not_start(self):
+        self.assertEqual(self.update('VERSION = "99.0.0"\n', s.VERSION), "old")
+
+    def test_older_or_damaged_files_are_not_installed(self):
+        self.assertEqual(self.update('VERSION = "1.0.0"\n', "1.0.0"), "old")
+        self.assertEqual(self.update('VERSION = "99.0.0"\ndef (', "99.0.0"), "old")
 
 
 class Version(unittest.TestCase):

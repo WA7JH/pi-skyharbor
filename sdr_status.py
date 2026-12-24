@@ -18,6 +18,7 @@ import glob
 import hashlib
 import html
 import importlib.util
+import ipaddress
 import json
 import math
 import os
@@ -35,7 +36,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = 8095
-VERSION = "2.9.3"
+VERSION = "2.9.4"
 
 # One entry per dongle, matched by the serial number written to its EEPROM.
 # The installer writes /opt/sdr-status/dongles.json; these are the defaults.
@@ -2550,6 +2551,67 @@ def job_serial(job):
     return job["entry"]["serial"]
 
 
+def set_radios(job_ids):
+    """Installer step, as root: list the aircraft and ship radios that were chosen.
+    Radios added later on the Radio setup page (UAT, APRS) stay, and so do changed settings."""
+    mine = {j["entry"]["service"]: j for j in JOBS if j["id"] in ("1090", "ais")}
+    try:
+        with open(DONGLES_FILE) as f:
+            cfg = [d for d in json.load(f) if isinstance(d, dict) and d.get("service")]
+    except (OSError, ValueError, TypeError):
+        cfg = []
+    out = []
+    for d in cfg:
+        job = mine.get(d["service"])
+        if job is None:
+            out.append(d)
+        elif job["id"] in job_ids:          # the installer has just labelled its dongle with this serial
+            out.append(dict(job["entry"], **dict(d, serial=job["entry"]["serial"])))
+    have = {d["service"] for d in out}
+    out += [dict(j["entry"]) for s, j in mine.items() if j["id"] in job_ids and s not in have]
+    tmp = DONGLES_FILE + ".new"
+    with open(tmp, "w") as f:
+        json.dump(out, f, indent=2)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, DONGLES_FILE)
+    return out
+
+
+ADSBX_CONF = "/etc/default/adsbexchange"
+
+
+def set_adsbx_location(lat, lon, alt_ft):
+    """Installer step, as root: put a new location in the ADS-B Exchange feeder's settings.
+    Returns True if anything changed. Its other settings aren't touched."""
+    with open(ADSBX_CONF) as f:
+        old = f.read()
+    text = old
+    for key, value in (("LATITUDE", lat), ("LONGITUDE", lon), ("ALTITUDE", alt_ft)):
+        m = re.search(r'^%s="?([^"\n]*)"?[ \t]*$' % key, text, re.M)
+        if not m:
+            raise ValueError("no %s in %s" % (key, ADSBX_CONF))
+        num = float(value)
+        now = re.fullmatch(r"\s*(-?[0-9.]+)\s*(ft|m)?\s*", m.group(1))
+        try:
+            have = float(now.group(1)) if now else None
+        except ValueError:
+            have = None
+        if key == "ALTITUDE":               # plain numbers are metres there
+            if have is not None and now.group(2) != "ft":
+                have /= 0.3048
+            same, value = have is not None and abs(have - num) < 1, "%sft" % value
+        else:
+            same = have is not None and abs(have - num) < 1e-6
+        if not same:
+            text = text[:m.start()] + '%s="%s"' % (key, value) + text[m.end():]
+    if text == old:
+        return False
+    shutil.copy2(ADSBX_CONF, ADSBX_CONF + ".bak")
+    with open(ADSBX_CONF, "w") as f:
+        f.write(text)
+    return True
+
+
 def load_pending():
     try:
         with open(PENDING_FILE) as f:
@@ -3959,8 +4021,51 @@ def frame_page(page_id):
                 __PATH__=p["path"], __ID__=p["id"])
 
 
+# Which names the pages answer to. A web site can point its own name at the Pi's address
+# ("DNS rebinding") and then use the pages through a visitor's browser. The browser still
+# sends that site's name, so only names that belong to a home network are accepted.
+HOSTS_FILE = "/etc/skyharbor/hosts"          # more names, one per line (for example behind a proxy)
+LOCAL_NAMES = (".local", ".lan", ".home", ".internal", ".home.arpa", ".localdomain", ".localhost", ".ts.net")
+
+
+def host_allowed(header):
+    """True if a request's Host header is an address, a local name or one listed in HOSTS_FILE."""
+    if not header:                           # browsers always send one
+        return True
+    host = header.strip().lower()
+    if host.startswith("["):
+        host = host[1:].split("]")[0]
+    else:
+        host = host.rsplit(":", 1)[0] if host.count(":") == 1 else host
+    host = host.rstrip(".")
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        pass
+    if "." not in host or host.endswith(LOCAL_NAMES):
+        return True
+    # The Pi's own name in the domain the router hands out, such as raspberrypi.fritz.box
+    for line in read("/etc/resolv.conf").splitlines():
+        word = line.lower().split()
+        if word[:1] in (["search"], ["domain"]) and \
+                host in ["%s.%s" % (socket.gethostname().lower(), d.strip(".")) for d in word[1:] if d.strip(".")]:
+            return True
+    return host in [x.split("#")[0].strip().lower() for x in read(HOSTS_FILE).splitlines()]
+
+
 class Handler(BaseHTTPRequestHandler):
+    def refused(self):
+        if host_allowed(self.headers.get("Host")):
+            return False
+        self.send_error(403, "Unknown name for this Pi",
+                        "Open SkyHarbor by the Pi's IP address instead. To allow this name, add it on a line "
+                        "of its own to %s on the Pi." % HOSTS_FILE)
+        return True
+
     def do_GET(self):
+        if self.refused():
+            return
         if self.path.startswith("/status.json"):
             body = json.dumps(status()).encode()
             ctype = "application/json"
@@ -4042,6 +4147,8 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self):
+        if self.refused():
+            return
         route = self.path.split("?")[0]
         if route not in ("/restart", "/update", "/radio", "/drones", "/ports"):
             self.send_error(404)
@@ -4155,6 +4262,16 @@ if __name__ == "__main__":
             sys.exit(assign_radios(sys.argv[sys.argv.index("--assign-radios") + 1:]))
         except (EOFError, KeyboardInterrupt):
             sys.exit("\nStopped.")
+    if "--set-radios" in sys.argv:
+        need_root("--set-radios")
+        print("radios:", ", ".join(d["service"] for d in set_radios(sys.argv[sys.argv.index("--set-radios") + 1:])))
+        sys.exit(0)
+    if "--set-adsbx-location" in sys.argv:       # 0: already right, 3: changed, anything else: failed
+        need_root("--set-adsbx-location")
+        try:
+            sys.exit(3 if set_adsbx_location(*sys.argv[sys.argv.index("--set-adsbx-location") + 1:][:3]) else 0)
+        except (OSError, ValueError, TypeError) as e:
+            sys.exit("ADS-B Exchange location not set: %s" % e)
     if "--setup" in sys.argv:
         setup()
         sys.exit(0)

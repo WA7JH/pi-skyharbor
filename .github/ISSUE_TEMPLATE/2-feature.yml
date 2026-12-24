@@ -1,0 +1,22 @@
+name: Ask for a feature
+description: Something you'd like SkyHarbor to do
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: "**This request is public.** Leave out your location, keys and other private details."
+  - type: textarea
+    id: need
+    attributes:
+      label: What would you like to do?
+      description: Describe what you need it for, not only the button or setting you have in mind.
+    validations:
+      required: true
+  - type: textarea
+    id: now
+    attributes:
+      label: How do you manage without it today?
+  - type: textarea
+    id: idea
+    attributes:
+      label: Your idea for how it could work

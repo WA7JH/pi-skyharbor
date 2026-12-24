@@ -1,0 +1,65 @@
+name: Report a problem
+description: Something in SkyHarbor isn't working
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **This report is public.** Leave out your location, sharing keys, feeder IDs, ntfy topic and IP addresses.
+        For a security problem, don't give the details here. Just say you've found one, and we'll arrange a private way to send them.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can we make it happen again?
+      description: What you did just before, step by step. If it comes and goes, say how often.
+  - type: input
+    id: version
+    attributes:
+      label: SkyHarbor version
+      description: It's in the bar at the top of every SkyHarbor page.
+      placeholder: 2.9.4
+    validations:
+      required: true
+  - type: dropdown
+    id: model
+    attributes:
+      label: Raspberry Pi model
+      options: [Pi 5, Pi 4, Pi 3, Pi 2, Another model]
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Raspberry Pi OS
+      options: [Bookworm (Legacy), Trixie, Another version, Not sure]
+    validations:
+      required: true
+  - type: checkboxes
+    id: radios
+    attributes:
+      label: Which parts do you use?
+      options:
+        - label: Aircraft 1090
+        - label: UAT 978
+        - label: Ships (AIS)
+        - label: APRS
+        - label: Drones (Remote ID)
+  - type: textarea
+    id: log
+    attributes:
+      label: Messages or log lines
+      description: Copy anything from the Status page's Watchdog section that fits. Check it for private details first.
+      render: text
+  - type: checkboxes
+    id: private
+    attributes:
+      label: Before you send it
+      options:
+        - label: I've left out my location, keys, feeder IDs, ntfy topic and IP addresses, in screenshots too.
+          required: true

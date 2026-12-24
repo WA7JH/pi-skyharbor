@@ -17,7 +17,7 @@
 # =============================================================================
 set -u
 
-SKYHARBOR_VERSION=2.9.3
+SKYHARBOR_VERSION=2.9.4
 
 LOG=/var/log/pi-sdr-feeder.log
 STATE=/etc/pi-sdr-feeder.conf
@@ -48,6 +48,15 @@ yesno() { # yesno "Question" y|n  -> returns 0 for yes
 }
 pause() { read -r -p "  $1  (press Enter) " _ < /dev/tty; }
 run()   { echo "+ $*" >> "$LOG"; "$@" >> "$LOG" 2>&1; }
+# Keep the answers for the next run. %q quotes each one, so a name like O'Brien can be read back.
+save_answers() {
+  local v
+  ( umask 077
+    for v in LAT LON ALT_FT NAME DO_ADSB DO_FR24 DO_FA DO_ADSBX DO_AIS FR24_KEY AIS_KEY NTFY_TOPIC; do
+      printf '%s=%q\n' "$v" "${!v:-}"
+    done > "$STATE" )
+  chmod 600 "$STATE"
+}
 
 # ---- 0. checks ---------------------------------------------------------------
 [ "$(id -u)" -eq 0 ] || { echo "Please run with sudo:  sudo bash install.sh"; exit 1; }
@@ -157,21 +166,7 @@ echo "  (e.g. skyharbor-yourcall-x7k2q9), and enter it here. Leave blank for no 
 ask NTFY_TOPIC "ntfy topic (optional)" "${NTFY_TOPIC:-}"
 NTFY_TOPIC="${NTFY_TOPIC//[^A-Za-z0-9_-]/}"
 
-cat > "$STATE" <<EOF
-LAT='$LAT'
-LON='$LON'
-ALT_FT='$ALT_FT'
-NAME='$NAME'
-DO_ADSB='$DO_ADSB'
-DO_FR24='$DO_FR24'
-DO_FA='$DO_FA'
-DO_ADSBX='$DO_ADSBX'
-DO_AIS='$DO_AIS'
-FR24_KEY='${FR24_KEY:-}'
-AIS_KEY='${AIS_KEY:-}'
-NTFY_TOPIC='${NTFY_TOPIC:-}'
-EOF
-chmod 600 "$STATE"
+save_answers
 ok "Answers saved (re-running the installer will offer them as defaults)."
 
 # ---- 2. base packages ---------------------------------------------------------
@@ -266,7 +261,7 @@ raw="no"
 mlat="no"
 mlat-without-gps="no"
 EOF
-      sed -i "s/^FR24_KEY=.*/FR24_KEY='$key'/" "$STATE"
+      FR24_KEY="$key"; save_answers
       systemctl enable fr24feed >/dev/null 2>&1; systemctl restart fr24feed
       ok "Flightradar24 reads from dump1090-fa. MLAT off (required when feeding other networks)."
     fi
@@ -287,7 +282,15 @@ EOF
       curl -sSL -o /tmp/axfeed.sh https://www.adsbexchange.com/feed.sh || die "Could not download the ADS-B Exchange installer."
       bash /tmp/axfeed.sh < /dev/tty || warn "ADS-B Exchange's installer reported a problem."
     else
-      ok "ADS-B Exchange already installed - keeping its settings."
+      # Already installed: keep its settings, but pass on a new location or height.
+      python3 "$SDR_STATUS" --set-adsbx-location "$LAT" "$LON" "$ALT_FT" >> "$LOG" 2>&1
+      case $? in
+        0) ok "ADS-B Exchange already installed. Its location is up to date." ;;
+        3) systemctl restart adsbexchange-feed adsbexchange-mlat >> "$LOG" 2>&1 \
+             && ok "ADS-B Exchange now has your new location." \
+             || warn "ADS-B Exchange has your new location, but didn't restart. See $LOG" ;;
+        *) warn "ADS-B Exchange's location could not be checked. See $LOG" ;;
+      esac
     fi
   fi
 else
@@ -336,18 +339,8 @@ fi
 
 # ---- 6. status page -------------------------------------------------------------
 say "Step 6 of 7: SDR status page"
-python3 - "$DO_ADSB" "$DO_AIS" "$ADSB_SERIAL" "$AIS_SERIAL" <<'PY'
-import json, sys
-adsb, ais, a_ser, s_ser = sys.argv[1:5]
-d = []
-if adsb == "y":
-    d.append({"serial": a_ser, "name": "ADS-B", "band": "1090 MHz", "service": "dump1090-fa",
-              "feed_port": 30003, "quiet_after": 30, "aircraft_json": "/run/dump1090-fa/aircraft.json"})
-if ais == "y":
-    d.append({"serial": s_ser, "name": "AIS", "band": "162 MHz marine VHF", "service": "ais-catcher",
-              "feed_port": 10110, "quiet_after": 180, "aircraft_json": None})
-json.dump(d, open("/opt/sdr-status/dongles.json", "w"), indent=2)
-PY
+# Radios added later (UAT, APRS) stay on the list.
+python3 "$SDR_STATUS" --set-radios "${JOBS[@]}" >> "$LOG" 2>&1 || die "Could not write the list of radios. See $LOG"
 cat > /etc/systemd/system/sdr-status.service <<'EOF'
 [Unit]
 Description=SDR status page (port 8095)
@@ -411,7 +404,7 @@ echo "  SkyHarbor status: http://$IP:8095/status   (radios, every page, restart 
 echo
 echo "FINISH ON EACH WEBSITE (sign in first)"
 if [ "$DO_FA" = y ]; then
-  fid=""; for i in 1 2 3 4 5 6; do fid=$(cat /var/cache/piaware/feeder_id 2>/dev/null) && [ -n "$fid" ] && break; sleep 10; done
+  fid=""; for _ in 1 2 3 4 5 6; do fid=$(cat /var/cache/piaware/feeder_id 2>/dev/null) && [ -n "$fid" ] && break; sleep 10; done
   if [ -n "$fid" ]; then
     echo "  FlightAware:  https://www.flightaware.com/adsb/piaware/claim/$fid"
   else
