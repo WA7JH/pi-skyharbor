@@ -994,6 +994,16 @@ class Hub(UsbBench):
             self.run_watchdog(1)
         self.assertEqual((s.load_power(), [a for _, a in self.powered]), (None, ["off", "off", "on", "on"]))
 
+    def test_time_without_usb_power_is_not_silence(self):
+        with open(s.WATCHDOG_STATE, "w") as f:
+            json.dump({"boot": s._boot_id(), "heard": {"B": True}, "trouble": {"B": {"since": None, "told": "", "mute": None}}}, f)
+        s.power_off()
+        before = time.monotonic()
+        self.run_watchdog(1)
+        st = s._load_json(s.WATCHDOG_STATE)
+        self.assertGreaterEqual(st["trouble"]["B"]["since"], before)
+        self.assertLess(s.silent_for(st, "B", 999999), 60)
+
     def test_watchdog_keeps_trying_if_power_does_not_come_on(self):
         s.power_off()
         with mock.patch.object(s, "_uhubctl", lambda t, a: False):
@@ -1038,20 +1048,72 @@ class Hub(UsbBench):
                 self.assertEqual(REAL_HUB_CAN_SWITCH("1-1.2"), individual)
 
 
+class UsbNetwork(UsbBench):
+    """The watchdog must not cut the Pi off by switching USB power."""
+
+    def adapters(self, model, *found):
+        """Is a USB adapter in use? found is (device path under /sys/devices, interface flags)."""
+        nets = {"/sys/class/net/n%d" % i: x for i, x in enumerate(found)}
+        with mock.patch.object(s, "_model", return_value=model), mock.patch.object(s.glob, "glob", lambda p: list(nets)), \
+                mock.patch.object(s.os.path, "realpath", lambda p: "/sys/devices/" + nets[p][0] + "/net/" + os.path.basename(p)), \
+                mock.patch.object(s, "read", lambda p: nets[os.path.dirname(p)][1]):
+            return s.usb_network_in_use()
+
+    def test_what_counts(self):
+        usb = "platform/soc/usb1/1-1/"
+        for model, found, want in (
+                (PI4, [("platform/scb/fd580000.ethernet", "0x1003"), ("virtual", "0x9")], False),       # built in, and lo
+                (PI4, [(usb + "1-1.3/1-1.3:1.0", "0x1003")], True),
+                (PI4, [(usb + "1-1.2/1-1.2.1/1-1.2.1:1.0", "0x1003")], True),                         # on a hub
+                (PI4, [(usb + "1-1.3/1-1.3:1.0", "0x1002")], False),                                  # turned off
+                (PI4, [(usb + "1-1.3/1-1.3:1.0", "")], True),                                         # can't tell
+                (PI4, [("platform/soc/fe980000.usb/gadget.0", "0x1003")], False),
+                (PI2, [(usb + "1-1.1/1-1.1:1.0", "0x1003")], False),                                  # a Pi 2's own port
+                (PI2, [(usb + "1-1.1/1-1.1:1.0", "0x1003"), (usb + "1-1.4/1-1.4:1.0", "0x1003")], True),
+                (PI3, [(usb + "1-1.1/1-1.1.1/1-1.1.1:1.0", "0x1003")], False),                        # a Pi 3 B+'s own port
+                (PI3, [(usb + "1-1.1/1-1.1.2/1-1.1.2:1.0", "0x1003")], True)):
+            with self.subTest(model=model, found=found):
+                self.assertEqual(self.adapters(model, *found), want)
+
+    def test_watchdog_gives_up_instead_of_switching_power(self):
+        shutil.rmtree(os.path.join(self.usb, "1-1.2"))
+        for adapter, cycles in ((True, 0), (False, 1)):
+            with self.subTest(adapter):
+                self.events.clear()
+                if os.path.exists(s.WATCHDOG_STATE):
+                    os.unlink(s.WATCHDOG_STATE)
+                with mock.patch.object(s, "radio_lock", lambda wait: True), mock.patch.object(s.os, "geteuid", return_value=0), \
+                        mock.patch.object(s, "wd_conf", lambda: dict(s.WATCHDOG_DEFAULTS)), mock.patch.object(s, "_svc_state", lambda u: "active"), \
+                        mock.patch.object(s, "_page_cards", dict), mock.patch.object(s, "wd_alert"), mock.patch.object(s, "usb_storage_in_use", lambda: False), \
+                        mock.patch.object(s, "pi_health", lambda: {"throttled": "0x0", "temp_c": 40}), \
+                        mock.patch.object(s, "usb_network_in_use", lambda: adapter, create=True), mock.patch.object(s, "usb_power_cycle", return_value="off") as cycle:
+                    for _ in range(5):
+                        s.watchdog()
+                self.assertEqual(cycle.call_count, cycles)
+                self.assertEqual([e for e, _ in self.events].count("GAVE UP"), int(adapter))
+                self.assertEqual(s._load_json(s.WATCHDOG_STATUS)["gave_up"], adapter)
+
+
 class Alerts(unittest.TestCase):
     """watch_trouble(): every radio gets phone alerts, not only 1090."""
     RADIOS = {"dump1090-fa": 30, "ais-catcher": 180, "dump978-fa": 1440, "skyharbor-aprs": 360}
 
     def setUp(self):
         self.st, self.said, self.state, self.enabled = {}, [], "active", True
-        for name, new in (("_svc_state", lambda u: self.state), ("_svc_enabled", lambda u: self.enabled)):
+        self.now, self.restarts, self.boot = 100000.0, 0, "one"
+        for name, new in (("_svc_state", lambda u: self.state), ("_svc_enabled", lambda u: self.enabled),
+                          ("_svc_restarts", lambda u: self.restarts), ("_boot_id", lambda: self.boot)):
             p = mock.patch.object(s, name, new)
             p.start()
             self.addCleanup(p.stop)
+        p = mock.patch.object(s.time, "monotonic", lambda: self.now)
+        p.start()
+        self.addCleanup(p.stop)
 
     def check(self, unit, age, times=1, conf=(), plugged=True):
         d = {"serial": "S", "name": "R", "band": "b", "service": unit}
         for _ in range(times):
+            self.now += 60
             s.watch_trouble(self.st, dict(s.WATCHDOG_DEFAULTS, **dict(conf)), d, {"S": {"pending": None}} if plugged else {},
                             {"S": {"last_age": age}}, lambda ev, *a: self.said.append(ev), lambda text: self.said.append("OK"))
         said, self.said = self.said, []
@@ -1074,6 +1136,65 @@ class Alerts(unittest.TestCase):
                 self.assertEqual(self.check(unit, 5, 5), ["STOPPED"])
                 self.state = "active"
                 self.assertEqual(self.check(unit, 5, 3), ["OK"])
+
+    def test_time_away_is_not_silence(self):
+        for unit, minutes in self.RADIOS.items():
+            with self.subTest(unit):
+                self.st = {}
+                self.check(unit, 5, 3)
+                self.check(unit, 9999999, 240, plugged=False)
+                self.assertEqual(self.check(unit, 9999999, minutes - 2), [])            # back, and nothing heard yet
+                self.assertEqual(self.check(unit, 9999999, 5), ["QUIET"])               # by now it should have
+
+    def test_time_with_the_program_down_is_not_silence(self):
+        self.check("ais-catcher", 5, 3)
+        self.state = "failed"
+        self.assertEqual(self.check("ais-catcher", 9999999, 300), ["STOPPED"])
+        self.state = "active"
+        self.assertEqual(self.check("ais-catcher", 9999999, 170), ["OK"])
+
+    def test_an_unplugged_silent_radio_still_says_when_it_hears_again(self):
+        self.assertEqual(self.check("ais-catcher", 180 * 60, 2), ["QUIET"])
+        self.check("ais-catcher", 9999999, 5, plugged=False)
+        self.assertEqual(self.check("ais-catcher", 5, 2), ["OK"])
+
+    def test_a_program_that_keeps_crashing(self):
+        said = []
+        for i in range(9):                                    # systemd starts it again every time
+            self.state = ("failed", "activating", "active")[i % 3]
+            self.restarts += 1
+            said += self.check("ais-catcher", 5)
+        self.assertEqual(said, ["STOPPED"])
+        self.state = "active"
+        self.assertEqual(self.check("ais-catcher", 5, 10), [])                          # not yet
+        self.assertEqual(self.check("ais-catcher", 5, 10), ["OK"])
+
+    def test_one_crash_or_old_ones_do_not_count(self):
+        self.restarts = 50                                    # from before the first check
+        self.assertEqual(self.check("ais-catcher", 5, 3), [])
+        for _ in range(5):
+            self.restarts += 1
+            self.assertEqual(self.check("ais-catcher", 5, 20), [])
+        self.restarts = 0                                     # restarted by hand
+        self.assertEqual(self.check("ais-catcher", 5, 3), [])
+
+    def test_silent_since_the_page_started(self):
+        for unit, minutes in self.RADIOS.items():
+            with self.subTest(unit):
+                self.st = {}
+                self.assertEqual(self.check(unit, None, minutes * 2), [])               # has never heard anything
+                self.check(unit, 5)
+                self.st = json.loads(json.dumps(self.st))                               # kept on disk
+                self.assertEqual(self.check(unit, None, minutes - 1), [])
+                self.assertEqual(self.check(unit, None, 5), ["QUIET"])
+                self.assertEqual(self.check(unit, 5), ["OK"])
+
+    def test_a_reboot_starts_the_clock_again(self):
+        self.check("ais-catcher", 5)
+        self.check("ais-catcher", None, 100)
+        self.boot, self.now = "two", 120.0
+        self.assertEqual(self.check("ais-catcher", None, 178), [])
+        self.assertEqual(self.check("ais-catcher", None, 5), ["QUIET"])
 
     def test_no_alert(self):
         self.assertEqual(self.check("dump978-fa", None, 9), [])                         # never heard anything

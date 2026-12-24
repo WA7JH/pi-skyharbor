@@ -2,6 +2,16 @@
 
 All notable changes to Pi SkyHarbor Feeder (formerly pi-sdr-feeder). Newest first.
 
+## 2.12.2 — 2026-12-24
+
+Fixes to the watchdog and phone alerts.
+
+- **The watchdog no longer switches USB power if the Pi has a USB network adapter turned on.** That could have cut the Pi off from your network. It logs why, and tells you the radio needs a hands-on check. The built-in network port on a Pi 2 or 3 doesn't count.
+- **No more false "hears nothing" alert when a radio comes back.** If a radio had been off or unplugged for hours, that time counted as silence. Now its silence is counted from when it's back. The same goes for the automatic restart of dump1090-fa.
+- **A program that keeps crashing now sends an alert.** Because it was started again each time, a check could find it running and never count it as down. Three crashes in 15 minutes are now enough.
+- **A radio that goes silent around a restart now sends an alert too.** SkyHarbor remembers which radios have ever heard something. Before, it only knew since the Status page last started.
+- Tested with simulated radios, not on a real Pi.
+
 ## 2.12.1 — 2026-12-24
 
 - **The Status page says whether a hub is connected as USB 2 or USB 3,** and only draws blue sockets for USB 3. A USB 3 hub on one of the Pi's black ports runs as USB 2, so it says that.

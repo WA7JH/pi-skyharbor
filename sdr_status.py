@@ -38,7 +38,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = 8095
-VERSION = "2.12.1"
+VERSION = "2.12.2"
 
 # One entry per dongle, matched by the serial number written to its EEPROM.
 # The installer writes /opt/sdr-status/dongles.json; these are the defaults.
@@ -2587,6 +2587,25 @@ def usb_storage_in_use():
     return False
 
 
+def usb_network_in_use():
+    """True if a USB network adapter is turned on, connected or not: cutting USB power would drop it,
+    and the Pi with it. The built-in network port of a Pi 2 or 3 is on USB too, but keeps its power."""
+    model = _model()
+    builtin = ("1-1.1.1" if "B Plus" in model else "1-1.1") if shared_ethernet(model) else ""
+    for net in glob.glob("/sys/class/net/*"):
+        parts = os.path.realpath(net).split("/")
+        devs = [x for x in parts if re.fullmatch(r"[0-9]+-[0-9]+(\.[0-9]+)*", x)]
+        if not devs or devs[-1] == builtin:
+            continue
+        try:
+            if not int(read(net + "/flags"), 16) & 1:
+                continue
+        except ValueError:
+            pass                                 # can't tell: assume it's in use
+        return True
+    return False
+
+
 def shared_ethernet(model):
     """True for models whose wired network hangs off the same USB hub (1-1) as the sockets."""
     return bool(re.search(r"Pi (2|3|Model B)", model))
@@ -2721,32 +2740,97 @@ QUIET_KEYS = {"dump1090-fa": "1090", "ais-catcher": "AIS", "dump978-fa": "978", 
 STOPPED_CHECKS = 3                # checks (minutes) a radio's program must be down before the alert
 
 
+CRASHES, CRASH_WINDOW = 3, 900     # this many crashes in this many seconds means a program won't stay up
+
+
+def _boot_id():
+    return read("/proc/sys/kernel/random/boot_id")
+
+
+def _svc_restarts(unit):
+    """How many times systemd has restarted a crashed program, or None. A restart by hand sets it to 0."""
+    try:
+        r = subprocess.run(["systemctl", "show", "-p", "NRestarts", "--value", unit], capture_output=True, text=True, timeout=15)
+        return int(r.stdout.strip())
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def trouble_start(st):
+    """Get the notes on each radio ready for this check. Their times are seconds since boot, which
+    setting the clock doesn't change, so after a reboot they start again."""
+    trouble, boot = st.setdefault("trouble", {}), _boot_id()
+    if st.get("boot") != boot:
+        st["boot"] = boot
+        for m in trouble.values():
+            radio_away(m)
+    return trouble
+
+
+def radio_away(m):
+    """A radio is off, unplugged or not running: it can't hear, so its silence counts from when it's back."""
+    m.update(since=time.monotonic(), mute=None, down=0, restarts=None, crashes=[])
+
+
+def silent_for(st, s, age):
+    """Seconds a radio has been there and heard nothing, or None if there's no telling. age is from
+    the Status page: seconds since the last message, or None if there's been none since the page
+    started. Then it counts from when that was first seen, if this radio has ever heard anything."""
+    m, now = (st.get("trouble") or {}).get(s) or {}, time.monotonic()
+    if age is None:
+        if not (st.get("heard") or {}).get(s) or m.get("mute") is None:
+            return None
+        age = now - m["mute"]
+    return age if m.get("since") is None else min(age, now - m["since"])
+
+
 def watch_trouble(st, c, d, plugged, cards, warn, good):
     """Alert once if a plugged-in radio's program won't stay up, or it stopped hearing anything, and
     once more when that's over. Every radio gets this. A radio that has gone has its own alert, and
-    one that hasn't heard anything since the Status page started isn't judged."""
-    s, unit, trouble = d["serial"], d.get("service"), st.setdefault("trouble", {})
-    if not unit or s not in plugged or plugged[s]["pending"] or not _svc_enabled(unit):
+    one that has never heard anything isn't judged."""
+    s, unit, trouble, now = d["serial"], d.get("service"), trouble_start(st), time.monotonic()
+    if not unit or (s in plugged and not _svc_enabled(unit)):
         trouble.pop(s, None)
         return
-    m, name = trouble.setdefault(s, {"down": 0, "told": ""}), "%s %s" % (d.get("name", "radio"), d.get("band", ""))
-    if _svc_state(unit) != "active":
-        m["down"] += 1
-        if m["down"] >= STOPPED_CHECKS and m["told"] != "stopped":
+    m, name = trouble.setdefault(s, {}), "%s %s" % (d.get("name", "radio"), d.get("band", ""))
+    for k, v in (("down", 0), ("told", ""), ("since", None), ("mute", None), ("restarts", None), ("crashes", [])):
+        m.setdefault(k, v)
+    if s not in plugged or plugged[s]["pending"]:
+        radio_away(m)
+        return
+    n, before = _svc_restarts(unit), m["restarts"]
+    if n is not None:
+        if before is not None:
+            m["crashes"] += [now] * min(n - before if n >= before else n, CRASHES)
+        m["restarts"] = n
+    m["crashes"] = [t for t in m["crashes"] if now - t < CRASH_WINDOW]
+    up = _svc_state(unit) == "active"
+    m["down"] = 0 if up else m["down"] + 1
+    if not up:
+        m["since"], m["mute"] = now, None
+    if m["down"] >= STOPPED_CHECKS or len(m["crashes"]) >= CRASHES:
+        if m["told"] != "stopped":
             m["told"] = "stopped"
             warn("STOPPED", "%s isn't running" % d.get("name", "radio"),
                  "%s is plugged in, but its program %s won't stay running" % (name, unit), True)
         return
-    m["down"] = 0
-    age, limit = (cards.get(s) or {}).get("last_age"), wd_num(c, "QUIET_ALERT_MINUTES_" + QUIET_KEYS[unit]) * 60 if unit in QUIET_KEYS else 0
+    if not up or m["crashes"]:           # wait and see
+        return
+    age = (cards.get(s) or {}).get("last_age")
+    if age is not None:
+        st.setdefault("heard", {})[s], m["mute"] = True, None
+    elif s in cards and m["mute"] is None:
+        m["mute"] = now
+    silent = silent_for(st, s, age)
+    limit = wd_num(c, "QUIET_ALERT_MINUTES_" + QUIET_KEYS[unit]) * 60 if unit in QUIET_KEYS else 0
     if m["told"] == "stopped":
         m["told"] = ""
         good("%s is running again" % name)
-    elif age is not None and limit > 0 and age >= limit and not m["told"]:
+    elif silent is not None and limit > 0 and silent >= limit and not m["told"]:
         m["told"] = "quiet"
         warn("QUIET", "%s hears nothing" % d.get("name", "radio"),
-             "%s has heard nothing for %d minutes. Check its antenna and cable" % (name, age // 60), True)
-    elif m["told"] == "quiet" and age is not None and (age < limit or limit <= 0):
+             "%s has heard nothing for %d minutes. Check its antenna and cable" % (name, silent // 60), True)
+    elif m["told"] == "quiet" and (limit <= 0 or (age is not None and age < limit)):
         m["told"] = ""
         good("%s is hearing traffic again" % name)
 
@@ -2764,6 +2848,11 @@ def watchdog():
         summary = _load_json(WATCHDOG_STATUS)
         if isinstance(summary, dict):
             _save_status(dict(summary, last_run=time.time(), paused=True))
+        st = _load_json(WATCHDOG_STATE)
+        if isinstance(st, dict):
+            for m in trouble_start(st).values():
+                radio_away(m)
+            _save_state(st)
         return
     if power:
         print("usb power:", power_on("because it had been off too long")["message"])
@@ -2865,6 +2954,11 @@ def watchdog():
                 st["missing"][d["serial"]]["gave_up"] = True
             wd_log("GAVE UP", "This Pi runs from a USB drive, so USB power is never switched; "
                    "%s needs a hands-on check" % ", ".join(label(d) for d in trying), hl())
+        elif trying and c.get("POWER_CYCLE", "1") == "1" and usb_network_in_use():
+            for d in trying:
+                st["missing"][d["serial"]]["gave_up"] = True
+            wd_log("GAVE UP", "This Pi has a USB network adapter, so the watchdog doesn't switch USB power; "
+                   "%s needs a hands-on check" % ", ".join(label(d) for d in trying), hl())
         elif trying and c.get("POWER_CYCLE", "1") == "1":
             for d in trying:
                 m = st["missing"][d["serial"]]
@@ -2930,6 +3024,7 @@ def watchdog():
                         cards = _page_cards()
                     card = cards.get(d["serial"])
                     age = card.get("last_age") if card else None
+                    age = silent_for(st, d["serial"], age) if age is not None else None
                     if age is not None and age >= limit and now - st["restarts"].get(unit + ":nodata", 0) >= WATCHDOG_NODATA_GAP:
                         res = _restart(unit)
                         st["restarts"][unit] = st["restarts"][unit + ":nodata"] = time.time()
@@ -2946,9 +3041,7 @@ def watchdog():
         except Exception as e:           # never let this stop the check from being saved
             print("alerts: %r" % e)
 
-    with open(WATCHDOG_STATE + ".new", "w") as f:
-        json.dump(st, f)
-    os.replace(WATCHDOG_STATE + ".new", WATCHDOG_STATE)
+    _save_state(st)
     gone = [st["missing"][d["serial"]] for d in DONGLES if d["serial"] in st["missing"]]
     summary = {"enabled": enabled, "last_run": time.time(), "alerts": bool(c.get("NTFY_TOPIC")),
                "power_cycle": c.get("POWER_CYCLE", "1") == "1", "uhubctl": bool(shutil.which("uhubctl")),
@@ -2959,6 +3052,12 @@ def watchdog():
                "cycles": max((m["cycles"] for m in gone if m["gave_up"]), default=0),
                "gave_up": any(m["gave_up"] for m in gone)}
     _save_status(summary)
+
+
+def _save_state(st):
+    with open(WATCHDOG_STATE + ".new", "w") as f:
+        json.dump(st, f)
+    os.replace(WATCHDOG_STATE + ".new", WATCHDOG_STATE)
 
 
 def _save_status(summary):
@@ -4462,7 +4561,7 @@ function renderWd(w){
   : 'uhubctl not installed yet, so it can only reset USB, not switch its power');
  const offs = w.off || [];
  if(offs.length) bits.push('leaving ' + offs.join(' and ') + ' alone: USB data turned off');
- if(w.gave_up) bits.push('stopped power-cycling after ' + w.cycles + ' tries: a radio needs a hands-on check');
+ if(w.gave_up) bits.push((w.cycles ? 'stopped power-cycling after ' + w.cycles + ' tries' : 'not switching USB power') + ': a radio needs a hands-on check');
  let h = `<div class="item"><span class="dot${on ? (w.missing.length ? ' down' : '') : ' amber'}"></span>
    <div class="grow">${on ? (w.missing.length ? 'A radio is missing' : offs.length ? 'All other radios present' : 'All radios present') : (w.paused && fresh ? 'Paused while USB power is off' : w.enabled ? 'Not running' : 'Off')}
    <div class="sub">${esc(bits.join(' · '))}</div></div></div>`;
