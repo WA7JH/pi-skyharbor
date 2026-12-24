@@ -121,7 +121,7 @@ Tap **Status** in the bar, or open `http://PI:8095/status`. Bookmark it on your 
 
 The Status page has a picture of your Pi's four USB sockets with what's plugged into each. SkyHarbor reads which model it's on and draws that one: Pi 2 Model B, Pi 3 Model B or B+, Pi 4 Model B or Pi 5. The picture is as you look into the ports with the board flat.
 
-**A USB hub** is drawn next to the Pi with all its sockets, and a cable to the port it's on. The sockets are in the hub's own order. If they run the other way on yours, press **Flip**.
+**A USB hub** is drawn next to the Pi with all its sockets, and a cable to the port it's on. Its title says whether it's connected as USB 2 or USB 3. Either is fine for the radios, which are USB 2 themselves. The sockets are in the hub's own order. If they run the other way on yours, press **Flip**.
 
 On a **Pi 4 Model B** there are two kinds of buttons, because disconnecting a stick and cutting its power are different things.
 

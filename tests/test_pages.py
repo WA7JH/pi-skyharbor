@@ -156,7 +156,7 @@ class Pages(unittest.TestCase):
         at = ["1.1", "1.2", "1.3", "1.4", "2", "3", "4"]
         sockets = [sock(n, *used.get(n, ()), usb_port="1-1.%d.%s" % (port, at[n - 1]), used=n in used, can=switch) for n in range(1, 8)]
         return {"show": True, "ports": ports, "model": "Raspberry Pi 4 Model B", "lan": lan, "switch": switch, "can": switch, "busy": False,
-                "result": None, "hint": "", "hubs": [{"port": port, "id": "045b:0209", "flip": False, "own": True, "gone": False, "sockets": sockets}],
+                "result": None, "hint": "", "hubs": [{"port": port, "id": "045b:0209", "usb": 3, "flip": False, "own": True, "gone": False, "sockets": sockets}],
                 "power": {"on": True, "auto": False, "left": None, "can": True, "why": "", "busy": False, "result": None} if switch else None}
 
     def open_usb(self, data, width=1280):
@@ -197,7 +197,7 @@ class Pages(unittest.TestCase):
     def test_hub_sockets_on_the_status_page(self):
         self.open_usb(self.usb())
         page = self.page
-        page.wait_for_selector("text=USB hub on port 2")
+        page.wait_for_selector("text=USB 3 hub on port 2")
         self.shot("hub")
         self.assertEqual(page.locator("#ports .sock").count(), 11)
         sizes = page.evaluate("[...new Set([...document.querySelectorAll('#ports .sock')].map(x => x.offsetWidth + 'x' + x.offsetHeight))]")
@@ -257,13 +257,23 @@ class Pages(unittest.TestCase):
         self.page.wait_for_function("document.querySelector('#ports .hubcase .num').textContent === '7'")
         self.assertEqual(self.asked, [("045b:0209", "flip", True)])
 
+    def test_usb_2_hub(self):
+        data = self.usb()
+        tab = "getComputedStyle(document.querySelector('#ports .hubcase .tab')).backgroundColor"
+        self.open_usb(data)
+        blue = self.page.evaluate(tab)
+        data["hubs"][0]["usb"] = 2
+        self.page.wait_for_selector("text=USB 2 hub on port 2", timeout=15000)
+        self.assertNotEqual(self.page.evaluate(tab), blue)
+        self.shot("usb2")
+
     def test_the_cable_goes_to_every_port(self):
         self.open_usb(self.usb())
         for lan in ("right", "left"):
             for port in (1, 2, 3, 4):
                 with self.subTest(lan=lan, port=port):
                     self.data = self.usb(port, lan, lan == "right")
-                    self.page.wait_for_selector("text=USB hub on port %d" % port, timeout=15000)
+                    self.page.wait_for_selector("text=USB 3 hub on port %d" % port, timeout=15000)
                     self.page.wait_for_function("l => !!document.querySelector('#ports .power') === l", arg=lan == "right", timeout=15000)
                     ends = self.page.evaluate("""() => { const p = document.querySelector('#ports svg path'), a = p.getPointAtLength(0), b = p.getPointAtLength(1e5),
                       o = p.ownerSVGElement.getBoundingClientRect(), h = [...document.querySelectorAll('#ports .pair .sock')].find(x => x.querySelector('.nm').textContent === 'Hub').getBoundingClientRect(),

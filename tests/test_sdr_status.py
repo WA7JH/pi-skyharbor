@@ -898,6 +898,17 @@ class Hub(UsbBench):
         info = s._load_json(s.WATCHDOG_STATUS)
         self.assertEqual((info["missing"], info["off"], info["hub_switch"]), ([], ["AIS"], ["045b:0209"]))
 
+    def test_usb_2_or_3(self):
+        self.assertEqual(self.hub()["usb"], 2)                # nothing on the USB 3 side
+        self.device("2-2", idVendor="045b", idProduct="0210", bDeviceClass="09", maxchild="4")
+        self.assertEqual(self.hub()["usb"], 3)
+        s.power_off()
+        self.assertEqual(self.hub()["usb"], 3)                # remembered while it's away
+        s.power_on()
+        self.remove_hub()
+        self.plug_hub(4)                                      # a black port has no USB 3 side
+        self.assertEqual(self.hub()["usb"], 2)
+
     def test_usb_3_side(self):
         for chip in ("2-2", "2-2.1"):
             self.device(chip, idVendor="045b", idProduct="0210", bDeviceClass="09", maxchild="4")
