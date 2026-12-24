@@ -298,6 +298,108 @@ class Numbering(unittest.TestCase):
         self.assertEqual(self.number(("00001090", "1-1.1", True), ("00000162", "1-1.2", True))[0], {})
 
 
+class IdleRadios(unittest.TestCase):
+    """Radio setup lists an idle stick that shares a job's serial, and can give it another job directly."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir, self.usb, self.ran, self.not_installed = tmp.name, [], [], set()
+        self.entry = {j["id"]: j["entry"] for j in s.JOBS}
+        self.stick("1-1.2.1.1", "00001090")
+        self.stick("1-1.2.1.2", "00001090", in_use=True)
+        self.stick("1-1.2.1.3", "00000162", in_use=True)
+        self.results = []
+
+        def run(cmd, **_):
+            self.ran.append(cmd)
+            return subprocess.CompletedProcess(cmd, int(cmd[1] == "enable" and cmd[2] in self.not_installed), "", "")
+
+        def write(port, old, new):
+            u = next(x for x in self.usb if x["usb_port"] == port)
+            self.assertEqual((u["eff"], u["in_use"]), (old, False))
+            u["eff"] = u["pending"] = new
+            return True, "written"
+        for name, new in (("usb_list", lambda: [dict(u) for u in self.usb]), ("DONGLES", [self.entry["1090"], self.entry["ais"]]),
+                          ("restart_ready", lambda: True), ("status", lambda: {"dongles": []}), ("aprs_installed", lambda: False),
+                          ("radio_result", lambda: None), ("RESTART_DIR", self.dir), ("_radio", {"requested": 0.0}),
+                          ("DONGLES_FILE", os.path.join(self.dir, "dongles.json")), ("write_serial", write),
+                          ("write_radio_result", self.results.append)):
+            p = mock.patch.object(s, name, new)
+            p.start()
+            self.addCleanup(p.stop)
+        for p in (mock.patch.object(s.subprocess, "run", run), mock.patch.object(s.time, "sleep")):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def stick(self, port, serial, in_use=False):
+        self.usb.append({"serial": serial, "pending": None, "eff": serial, "usb_port": port, "node": port,
+                         "in_use": in_use, "product": "SDR"})
+
+    def saved(self):
+        with open(s.DONGLES_FILE) as f:
+            return json.load(f)
+
+    def requests(self):
+        return [n for n in os.listdir(self.dir) if n.startswith("skyharbor-label")]
+
+    def test_the_idle_one_is_listed_and_the_working_one_has_the_job(self):
+        d = s.radios_data()
+        self.assertEqual([(u["usb_port"], u["serial"], u["of"], u["sure"]) for u in d["spare"]],
+                         [("1-1.2.1.1", "00001090", "Aircraft 1090", True)])
+        self.assertEqual({j["id"]: j["usb_port"] for j in d["jobs"]}, {"1090": "1-1.2.1.2", "978": None, "ais": "1-1.2.1.3"})
+        self.assertEqual(d["new"], [])
+
+    def test_every_stick_is_listed_once(self):
+        self.stick("1-1.2.1.4", "00001090")
+        self.stick("1-1.2.2", "00000001")
+        d = s.radios_data()
+        listed = [u["usb_port"] for u in d["spare"] + d["new"]] + [j["usb_port"] for j in d["jobs"] if j["usb_port"]]
+        self.assertEqual(sorted(listed), sorted(u["usb_port"] for u in self.usb))
+
+    def test_the_idle_one_can_be_given_a_job(self):
+        self.assertEqual(s.request_label("978", "1-1.2.1.1")[0], 200)
+        self.assertEqual(self.requests(), ["skyharbor-label.978.1-1.2.1.1.00001090"])
+
+    def test_the_working_ones_cannot(self):
+        for port in ("1-1.2.1.2", "1-1.2.1.3"):
+            self.assertEqual(s.request_label("978", port)[0], 409)
+        self.assertEqual(s.request_label("ais", "1-1.2.1.1")[0], 409)      # that job is taken
+        self.assertEqual(self.requests(), [])
+
+    def test_nobody_can_tell_when_neither_is_in_use(self):
+        self.usb[1]["in_use"] = False
+        self.assertEqual([u["sure"] for u in s.radios_data()["spare"]], [False])
+        for port in ("1-1.2.1.1", "1-1.2.1.2"):
+            self.assertEqual(s.request_label("978", port)[0], 409)
+
+    def test_the_root_helper_checks_again(self):
+        self.usb[0]["in_use"], self.usb[1]["in_use"] = True, False         # they swapped after the page asked
+        s.label_dongle("978", "1-1.2.1.1", "00001090")
+        self.assertFalse(self.results[0]["ok"])
+        self.assertEqual((self.ran, self.usb[0]["eff"]), ([], "00001090"))
+
+    def test_choosing_a_job_starts_its_programs_at_boot(self):
+        s.label_dongle("978", "1-1.2.1.1", "00001090")
+        self.assertTrue(self.results[0]["ok"])
+        self.assertEqual(self.usb[0]["eff"], "00000978")
+        for unit in ("dump978-fa", "skyaware978"):
+            self.assertIn(["systemctl", "enable", unit], self.ran)
+        self.assertFalse([c for c in self.ran if "dump1090-fa" in c or "ais-catcher" in c])
+        self.assertEqual([d["service"] for d in self.saved()], ["dump1090-fa", "ais-catcher", "dump978-fa"])
+
+    def test_says_so_if_the_program_is_not_installed(self):
+        self.not_installed = {"dump978-fa"}
+        s.label_dongle("978", "1-1.2.1.1", "00001090")
+        self.assertTrue(self.results[0]["ok"])
+        self.assertIn("But dump978-fa couldn't be set to start", self.results[0]["message"])
+
+    def test_nothing_is_turned_on_if_the_write_fails(self):
+        with mock.patch.object(s, "write_serial", return_value=(False, "no")):
+            s.label_dongle("978", "1-1.2.1.1", "00001090")
+        self.assertFalse([c for c in self.ran if c[1] == "enable"])
+
+
 class Ports(unittest.TestCase):
     """The USB ports section, on a simulated Pi 4 with a fake /sys/bus/usb/devices."""
 

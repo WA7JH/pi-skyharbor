@@ -2,6 +2,17 @@
 
 All notable changes to Pi SkyHarbor Feeder (formerly pi-sdr-feeder). Newest first.
 
+## 2.11.0 — 2026-12-24
+
+Radio setup, for when two dongles share a serial number.
+
+- **Every dongle that's plugged in now has its own row.** One that shared a serial with a working radio used to show up only in the red warning. Now it's listed as **Idle**, with its USB port and the job whose serial it has.
+- **An idle dongle can be given a job in one step.** Before, you had to give it its own number first. If none of the dongles with that serial is in use, SkyHarbor can't tell which one has the job, so it lists them but won't change either that way.
+- **The working dongle is now the one shown with the job.** When two shared a serial, the page could show the idle one's USB port.
+- **Choosing a job also sets its programs to start when the Pi boots.** If UAT had been turned off, it used to stay off after the next reboot, and the watchdog left it alone. If a program isn't installed, the page says so.
+- `radios.json` has a new `spare` list. Nothing was renamed or removed.
+- Tested with simulated radios and with the page in Chrome, not on a Pi.
+
 ## 2.10.1 — 2026-12-24
 
 Fixes from a review of 2.10.0.
