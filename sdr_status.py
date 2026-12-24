@@ -35,7 +35,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = 8095
-VERSION = "2.9.2"
+VERSION = "2.9.3"
 
 # One entry per dongle, matched by the serial number written to its EEPROM.
 # The installer writes /opt/sdr-status/dongles.json; these are the defaults.
@@ -1060,7 +1060,7 @@ def get_lib(name):
 # Like Leaflet they're downloaded once and kept, and only used if they're exactly the files this
 # version expects. Without them the map draws its own simple shapes.
 SYMBOLS = {  # name -> (sha256, content type)
-    "mapdraw.js": ("b7ccbf4c320fcec38cc41a6e6a3d5fc79556e40e54ea56536bab7d5667430ca9", "application/javascript"),
+    "mapdraw.js": ("f344f3a5926b5d111b0aacc8c7ed971f29542c371fc2910324900235e14dd969", "application/javascript"),
     "mapdraw.css": ("8aaf3f7d3f5715172e00ee7d01aec9803a9ae54fff91ccea4f4d8f7aa443ab94", "text/css"),
     "aircraft.js": ("473310c9e8ff5d267669bbe272409180b765f2e1376414255304d796ef2bfadd", "application/javascript"),
     "sym0.png": ("b22875a93e0a114b4d4e6da1089349fabfc82cf0ceff78b5f3e2d72ef357847f", "image/png"),

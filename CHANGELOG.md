@@ -2,6 +2,12 @@
 
 All notable changes to Pi SkyHarbor Feeder (formerly pi-sdr-feeder). Newest first.
 
+## 2.9.3 — 2026-12-23
+
+- **Updated the map's drawing code to CommsUnit 3.59.1's.** The map should look the same. The new code only adds support for a ship type picked by hand in CommsUnit, which SkyHarbor doesn't send.
+- The Pi downloads the new file once. Until it has it, the map draws its simple shapes.
+- Nothing changed in `status.json` or `map.json`.
+
 ## 2.9.2 — 2026-12-23
 
 - **The Status page now warns when SDRs share a serial number,** with the USB ports they're on and a link to Radio setup, where **Give each its own number** fixes it.

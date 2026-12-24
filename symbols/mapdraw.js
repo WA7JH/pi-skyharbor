@@ -390,8 +390,9 @@ function droneSvg(z, e){
 }
 const WSF = ['CATHLAMET','CHELAN','CHETZEMOKA','CHIMACUM','ISSAQUAH','KALEETAN','KENNEWICK','KITSAP','KITTITAS','PUYALLUP','SALISH','SAMISH','SEALTH','SPOKANE','SUQUAMISH','TACOMA','TILLIKUM','TOKITAE','WALLA WALLA','WENATCHEE','YAKIMA'];
 const WSF_MMSI = new Set(['366709770','366772750','367649320','366710820','367480010','368027230','367608860','366772780','366709780','366772760','366749710','366772990','367712660','366772960','366773070','366773040','367463060','366772980','366759130','366773090','367479990']);
-function isKt(e){ const kn = (e.name||'').toUpperCase().trim().replace(/^((M\/?V)\b[ .\/-]*)+/,'').trim(); return !!(KT_MMSI[String(e.mmsi||'')] || KT_FERRY[kn]); }
+function isKt(e){ if (e.mk && e.mk !== 'wsfA') return false; const kn = (e.name||'').toUpperCase().trim().replace(/^((M\/?V)\b[ .\/-]*)+/,'').trim(); return !!(KT_MMSI[String(e.mmsi||'')] || KT_FERRY[kn]); }
 function isWsf(e){
+  if (e.mk && e.mk !== 'wsfA') return false;   // you say it's something else
   if (WSF_MMSI.has(String(e.mmsi||'')) || SHTAGS.of(e) === 'wsf') return true;
   if (e.type!=null && e.type>0 && (e.type<60 || e.type>=70)) return false;
   let n = (e.name||'').toUpperCase().trim().replace(/\s+/g,' '); const tagged = /^WSF\b/.test(n);
@@ -410,7 +411,7 @@ function shipColor(e){
   if (tag === 'sar') return {role:'sar', fill:'#F97316', stroke:'#10161B'};
   return shipColorBase(e);
 }
-function isHospShip(e){ return e.type === 58 || /^(USNS )?(MERCY|COMFORT)\b/.test((e.name||'').toUpperCase()) && (e.type === 35 || e.type === 58 || /^USNS/.test((e.name||'').toUpperCase())) || String(e.mmsi||'') === '367816000'; }
+function isHospShip(e){ if (e.mk) return e.mk === 'hosp'; return e.type === 58 || /^(USNS )?(MERCY|COMFORT)\b/.test((e.name||'').toUpperCase()) && (e.type === 35 || e.type === 58 || /^USNS/.test((e.name||'').toUpperCase())) || String(e.mmsi||'') === '367816000'; }
 function shipColorBase(e){
   const t = e.type, n = (e.name||'').toUpperCase(), dark = '#10161B';
   if (isHospShip(e)) return {role:'med', fill:'#F2F4F6', stroke:dark};
@@ -436,6 +437,7 @@ const CG_CLASS = {STORIS:'cgIce', HEALY:'cgIce', 'POLAR STAR':'cgIce', 'POLAR SE
   'ANTHONY PETIT':'cgBuoy', 'BARBARA MABRITY':'cgBuoy', 'WILLIAM TATE':'cgBuoy', 'HARRY CLAIBORNE':'cgBuoy', 'MARIA BRAY':'cgBuoy', 'HENRY BLAKE':'cgBuoy', 'GEORGE COBB':'cgBuoy'};
 function cgName(e){ return (e.name||'').toUpperCase().trim().replace(/\s+/g,' ').replace(/^((USCGC?|CGC?|COAST ?GUARD)\b[ .\/-]*)+/,'').trim(); }
 function isCg(e){
+  if (e.mk) return /^cg/.test(e.mk);
   const n = (e.name||'').toUpperCase().trim();
   if (CG_MMSI[String(e.mmsi||'')] || /^USCG|COAST ?GUARD|^CG ?\d{3,}/.test(n)) return true;
   return /^CGC?\b[ .-]*[A-Z]/.test(n) && (e.type == null || e.type <= 0 || e.type === 35 || e.type === 55);
@@ -443,10 +445,12 @@ function isCg(e){
 function cgKind(e, tag){ return tag === 'cgIce' || tag === 'cgBuoy' ? tag : CG_MMSI[String(e.mmsi||'')] || CG_CLASS[cgName(e)] || 'cg'; }
 const WSF_TWO = new Set(['ISSAQUAH','KITTITAS','KITSAP','CATHLAMET','CHELAN','SEALTH','KALEETAN','YAKIMA','TOKITAE','SAMISH','CHIMACUM','SUQUAMISH']);
 function shipKind(e, role){
+  if (e.mk && e.mk !== 'wsfA') return e.mk;
   if (isWsf(e)) { const n = (e.name||'').toUpperCase().replace(/^((WSF|M\/?V)\b[ .\/-]*)+/,'').trim(); return WSF_TWO.has(n) ? 'wsfB' : 'wsfA'; }
   const t = e.type, n = (e.name||'').toUpperCase();
   const kn = n.replace(/^((M\/?V)\b[ .\/-]*)+/,'').trim();
   if (KT_MMSI[String(e.mmsi||'')] || KT_FERRY[kn]) return KT_MMSI[String(e.mmsi||'')] || KT_FERRY[kn];
+  if (e.mk) return e.mk;
   if (role === 'cg' || role === 'cgIce' || role === 'cgBuoy' || isCg(e)) return cgKind(e, role);
   if (role === 'law' || t === 55) return 'law';
   if (role === 'sar' || t === 51) return 'sar';
