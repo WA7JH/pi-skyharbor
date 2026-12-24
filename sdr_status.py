@@ -38,7 +38,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = 8095
-VERSION = "2.11.0"
+VERSION = "2.12.0"
 
 # One entry per dongle, matched by the serial number written to its EEPROM.
 # The installer writes /opt/sdr-status/dongles.json; these are the defaults.
@@ -487,7 +487,7 @@ def read(path):
 
 def usb_dongles():
     found = {}
-    for dev in glob.glob("/sys/bus/usb/devices/*"):
+    for dev in glob.glob(USB_DEVICES + "/*"):
         if (read(dev + "/idVendor"), read(dev + "/idProduct")) in RTL_IDS:
             found[read(dev + "/serial")] = {
                 "usb_port": os.path.basename(dev),
@@ -564,7 +564,7 @@ def status():
     for u in listed:                     # of radios that share a serial, show the one that's working
         if u.get("in_use") and u["serial"] in usb:
             usb[u["serial"]] = u
-    off = off_serials()
+    off, power, hubs = off_serials(), load_power(), usb_hubs()
     cards = []
     for d in DONGLES:
         s = d["serial"]
@@ -583,8 +583,10 @@ def status():
         if d.get("aircraft_json"):
             _, data_age, fresh = aircraft_file(d["aircraft_json"])
             stopped = list_stopped(d["aircraft_json"], data_age, fresh)
-        if not u and s in off:
-            state, label = "amber", "USB PORT TURNED OFF"
+        if not u and power:
+            state, label = "amber", "USB POWER IS OFF"
+        elif not u and s in off:
+            state, label = "amber", "USB DATA TURNED OFF"
         elif not u:
             state, label = "red", "UNPLUGGED"
         elif svc != "active":
@@ -599,6 +601,7 @@ def status():
                 "state": state, "label": label, "service": d["service"],
                 "service_state": svc, "usb_port": u["usb_port"] if u else None,
                 "per_min": per_min, "per_10s": per_10s, "last_age": age, "port_off": not u and s in off,
+                "power_off": bool(not u and power), "usb_place": usb_place(u["usb_port"], hubs) if u else "",
                 "data_age": data_age, "not_updating": stopped}
         if is_uat(d):
             card["uplinks_per_min"], card["downlinks_per_min"] = up_min, down_min
@@ -1259,7 +1262,7 @@ window.shBar = function(j) {
   const m = document.getElementById('meta'); if (m) m.textContent = j.host + ' · ' + j.time;
   const ub = document.getElementById('updb'); ub.hidden = !j.update; if (j.update) ub.textContent = 'Update ' + j.update;
   document.getElementById('chips').innerHTML = j.dongles.map(d =>
-    `<a class="chip ${esc(d.state)}" href="/status#r-${esc(d.serial)}" title="${esc(d.name + ' · ' + d.band + ': ' + d.label)}"><i></i>${esc(SHORT[d.service] || d.name)}<span>${d.port_off ? 'off' : d.state === 'red' ? 'unplugged' : d.not_updating && d.state === 'amber' ? 'not updating' : d.state === 'amber' ? 'quiet' : rate(d.per_min)}</span></a>`).join('')
+    `<a class="chip ${esc(d.state)}" href="/status#r-${esc(d.serial)}" title="${esc(d.name + ' · ' + d.band + ': ' + d.label)}"><i></i>${esc(SHORT[d.service] || d.name)}<span>${d.power_off ? 'no power' : d.port_off ? 'data off' : d.state === 'red' ? 'unplugged' : d.not_updating && d.state === 'amber' ? 'not updating' : d.state === 'amber' ? 'quiet' : rate(d.per_min)}</span></a>`).join('')
     + (j.drones ? `<a class="chip ${esc(j.drones.state)}" href="/status#r-drones" title="${esc('Drones: ' + j.drones.label)}"><i></i>DRONE<span>${j.drones.state === 'red' ? 'unplugged' : j.drones.state === 'amber' ? 'not ready' : j.drones.count + ' heard'}</span></a>` : '');
 };
 let busy = false;
@@ -1390,8 +1393,8 @@ def restart_helper():
             continue                     # handled last, below
         m = LABEL_RE.match(n)
         drone = DRONE_RE.match(n)
-        port = PORT_RE.match(n)
-        if m or drone or port or n == NUMBER_REQUEST:
+        port, socket, power = PORT_RE.match(n), SOCKET_RE.match(n), POWER_REQUEST.match(n)
+        if m or drone or port or socket or power or n == NUMBER_REQUEST:
             held = held or radio_lock(wait=True)     # keep the watchdog away while writing
         if m:
             try:
@@ -1406,6 +1409,17 @@ def restart_helper():
                 ok, message = False, "Couldn't switch the port (%s)." % e.__class__.__name__
             print("port:", message)
             write_radio_result({"port": int(port.group(1)), "ok": ok, "message": message}, PORT_RESULT)
+            continue
+        if socket:
+            try:
+                ok, message = switch_socket(socket.group(1), socket.group(2) == "on", socket.group(3).lstrip("."))
+            except Exception as e:
+                ok, message = False, "Couldn't switch the socket (%s)." % e.__class__.__name__
+            print("socket:", message)
+            write_radio_result({"socket": socket.group(1), "ok": ok, "message": message}, PORT_RESULT)
+            continue
+        if power:
+            power_request(power.group(1))
             continue
         if drone:
             try:
@@ -1456,6 +1470,12 @@ WATCHDOG_DEFAULTS = {
     "CYCLE_GAP_MINUTES": "10",  # at least this long between power cycles
     "MAX_CYCLES": "3",         # tries for each radio, then just alert until that radio is back
     "NO_DATA_MINUTES_1090": "15",  # 1090 plugged in but silent this long: restart dump1090-fa (0 = off)
+    # Phone alert when a radio that was hearing traffic has heard nothing for this long (0 = never).
+    # Each band has its own pace: aircraft are nearly always in range, ships and UAT come and go.
+    "QUIET_ALERT_MINUTES_1090": "30",
+    "QUIET_ALERT_MINUTES_AIS": "180",
+    "QUIET_ALERT_MINUTES_978": "1440",
+    "QUIET_ALERT_MINUTES_APRS": "360",
     "NTFY_SERVER": "https://ntfy.sh",
     "NTFY_TOPIC": "",          # empty = no phone alerts
     "NTFY_TOKEN": "",          # only for a private ntfy server that needs one
@@ -1473,6 +1493,12 @@ POWER_OFF_SECONDS=20
 CYCLE_GAP_MINUTES=10
 MAX_CYCLES=3
 NO_DATA_MINUTES_1090=15
+
+# Alert when a radio that was hearing traffic has heard nothing for this many minutes (0 = never).
+QUIET_ALERT_MINUTES_1090=30
+QUIET_ALERT_MINUTES_AIS=180
+QUIET_ALERT_MINUTES_978=1440
+QUIET_ALERT_MINUTES_APRS=360
 
 # Phone alerts with ntfy (free): install the ntfy app, subscribe to a topic name that
 # nobody could guess (for example skyharbor-yourcall-x7k2q9), and put it here.
@@ -1657,8 +1683,13 @@ def port_devices(n):
 def port_id(n):
     """Which devices are on a socket, as one short code each ("" if there are none). It's made from
     the vendor, product and serial, not the device number: that changes at every reconnect."""
+    return devices_id(port_devices(n))
+
+
+def devices_id(names):
+    """port_id() for any list of USB devices."""
     codes = []
-    for name in port_devices(n):
+    for name in names:
         path = os.path.join(USB_DEVICES, name)
         product, serial, vendor = (read(path + "/" + x) for x in ("idProduct", "serial", "idVendor"))
         if vendor:                       # read last: if it's blank, the device went away meanwhile
@@ -1669,14 +1700,24 @@ def port_id(n):
 def port_changed(n, shown):
     """Why a socket can't be turned off (it has something the page didn't show), or "".
     Something that has gone is fine: a failing stick comes and goes."""
-    new = collections.Counter(filter(None, port_id(n).split("."))) - collections.Counter(shown.split("."))
-    return "What's plugged into port %d has changed, so it was left on. Check it and try again." % n if new else ""
+    return newly_there(port_id(n), shown) and "What's plugged into port %d has changed, so it was left on. Check it and try again." % n
+
+
+def newly_there(now, shown):
+    """"new" if now, a port_id(), has a device that shown doesn't, or ""."""
+    more = collections.Counter(filter(None, now.split("."))) - collections.Counter(shown.split("."))
+    return "new" if more else ""
 
 
 def port_protected(n):
     """Why this socket must stay on (a drive or the network is on it), or ""."""
+    return protected(lambda part: port_of(part) == n)
+
+
+def protected(is_here):
+    """port_protected() for any place: is_here says whether a USB device such as 1-1.2 is on it."""
     def on_port(path):
-        return any(port_of(part) == n for part in os.path.realpath(path).split("/"))
+        return any(is_here(part) for part in os.path.realpath(path).split("/"))
     if any(on_port(b) for b in glob.glob("/sys/block/*")):
         return "A USB drive is on this port, so it stays on."
     if any(on_port(i) for i in glob.glob("/sys/class/net/*")):
@@ -1702,7 +1743,7 @@ def save_ports_off(off):
 
 
 def off_serials():
-    return {s for p in load_ports_off().values() for s in p.get("serials", [])}
+    return {s for p in list(load_ports_off().values()) + load_sockets_off() for s in p.get("serials", [])}
 
 
 def forget_moved(usb):
@@ -1715,6 +1756,14 @@ def forget_moved(usb):
             p["serials"], moved = stay, True
     if moved:
         save_ports_off(off)
+    off, moved = load_sockets_off(), False
+    for e in off:
+        here = socket_path(e)
+        stay = [s for s in e.get("serials", []) if s not in usb or (here and on_socket(usb[s]["usb_port"], here))]
+        if stay != e.get("serials", []):
+            e["serials"], moved = stay, True
+    if moved:
+        save_sockets_off(off)
 
 
 def spot_taken(usb_port):
@@ -1732,22 +1781,13 @@ def _write_switch(path, value):
 
 def port_set(n, on):
     """As root: connect or disconnect a socket. Returns True if every side took it."""
-    want, ok = "0" if on else "1", True
-    paths = port_switches(n)
-    for p in paths:
-        try:
-            if read(p) != want:
-                _write_switch(p, want)
-            ok = ok and read(p) == want
-        except OSError:
-            ok = False
-    return bool(paths) and ok
+    return _set_switches(port_switches(n), on)
 
 
 def apply_ports_off():
     """As root: turn off again the ports that were off (after a reboot or a USB power cycle)."""
     off = load_ports_off()
-    if not off or not ports_supported():       # none are ever off unless this Pi can switch them
+    if not ports_supported():                  # none are ever off unless this Pi can switch them
         return
     for n in sorted(off):
         why = port_protected(n)
@@ -1755,6 +1795,7 @@ def apply_ports_off():
             print("port %d left on: %s" % (n, why))
         elif not port_set(n, False):
             print("port %d couldn't be turned off" % n)
+    apply_sockets_off()
 
 
 class _CtrlTransfer(ctypes.Structure):
@@ -1793,9 +1834,13 @@ def _job_for(serial):
 
 def describe_port(n, radios, connected=()):
     """What's on a socket: name, short name for the picture, serial, kind and what stops without it."""
-    devs = port_devices(n)
+    return describe_devices(port_devices(n), radios, n in connected)
+
+
+def describe_devices(devs, radios, connected=False):
+    """describe_port() for any list of USB devices, the one plugged straight in first."""
     if not devs:
-        if n in connected:
+        if connected:
             return {"name": "Something that doesn't answer", "pic": "Unknown", "serial": "", "kind": "bad", "warn": "",
                     "text": "Plugged in, but the Pi can't identify it", "serials": []}
         return {"name": "Nothing found", "pic": "Empty", "serial": "", "kind": "empty", "warn": "",
@@ -1831,6 +1876,18 @@ def describe_port(n, radios, connected=()):
     return out
 
 
+_seen = {"ports": {}, "hubs": {}}      # what was last on each port, for while its power or data is off
+
+
+def radio_state(d, cards):
+    """Put how a radio is doing, from its status card, in its describe_port() entry."""
+    if d["kind"] == "other" and d["serial"] in cards:
+        c = cards[d["serial"]]
+        d["kind"] = "ok" if c["state"] == "green" else "bad"
+        d["text"] = {"green": "Receiving", "red": "Waiting for a replug"}.get(
+            c["state"], "No signal" if c["service_state"] == "active" else "Its decoder isn't running")
+
+
 def ports_data():
     """For the status page (runs unprivileged)."""
     if not ports_supported():
@@ -1841,27 +1898,29 @@ def ports_data():
     result = _load_json(os.path.join(RUN_DIR, PORT_RESULT))
     if not isinstance(result, dict) or time.time() - result.get("time", 0) > 60:
         result = None
-    ports, lay, switch = [], port_layout(), ports_switchable()
+    ports, lay, switch, power = [], port_layout(), ports_switchable(), load_power()
     for n, where in lay["where"].items():
         d = describe_port(n, radios, connected)
+        if power:                                   # show what was there before the power went off
+            d.update(_seen["ports"].get(n) or {}, kind="empty", text="No power")
+        elif n not in off:
+            _seen["ports"][n] = {"name": d["name"], "pic": d["pic"], "serial": d["serial"]}
         saved = off.get(n)
         if saved and not port_devices(n):
             d.update(name=saved.get("name") or "Nothing found", pic=saved.get("pic") or "Empty",
                      serial=(saved.get("serials") or [""])[0], text="Off: turned off from this page")
         elif saved:
             d["text"] = port_protected(n) or "Being turned off"
-        elif d["kind"] == "other" and d["serial"] in cards:
-            c = cards[d["serial"]]
-            d["kind"] = "ok" if c["state"] == "green" else "bad"
-            d["text"] = {"green": "Receiving", "red": "Waiting for a replug"}.get(
-                c["state"], "No signal" if c["service_state"] == "active" else "Its decoder isn't running")
+        else:
+            radio_state(d, cards)
         locked = "" if saved or not switch else port_protected(n)
         ports.append({"n": n, "where": where, "name": d["name"], "pic": d["pic"], "serial": d["serial"],
                       "kind": d["kind"], "text": d["text"], "id": port_id(n), "warn": d.get("warn", ""), "on": not saved, "locked": locked,
                       "blue": lay["blue"] and n < 3})
     return {"show": True, "ports": ports, "model": _model().split(" Rev")[0], "lan": lay["lan"], "switch": switch,
             "can": switch and restart_ready() and all(port_switches(n) for n in lay["usb"]),
-            "busy": _port_busy(result), "result": result}
+            "busy": _port_busy(result), "result": result,
+            "hubs": hubs_data(radios, cards, switch, off, power), "power": power_data() if switch else None, "hint": moved_hint(off, radios)}
 
 
 def _port_busy(result):
@@ -1884,6 +1943,13 @@ def request_port(n, on, shown=""):
         return 400, "Unknown request"
     if not on and port_changed(n, shown):
         return 409, port_changed(n, shown)
+    return _port_request(name, "Turning port %d's data %s..." % (n, "on" if on else "off"))
+
+
+def _port_request(name, done):
+    """Leave a request to switch something for the root helper. Returns (http status, message)."""
+    if load_power():
+        return 409, "The Pi's USB power is off. Power it back on first."
     with lock:
         result = _load_json(os.path.join(RUN_DIR, PORT_RESULT))
         if _port_busy(result if isinstance(result, dict) else None):
@@ -1894,7 +1960,7 @@ def request_port(n, on, shown=""):
     except OSError:
         _port["requested"] = before
         return 503, "Couldn't pass the request on"
-    return 200, "Turning port %d %s..." % (n, "on" if on else "off")
+    return 200, done
 
 
 def switch_port(n, on, shown=""):
@@ -1902,13 +1968,15 @@ def switch_port(n, on, shown=""):
     when it asked: anything else there now stays on. Returns (ok, message)."""
     if not ports_supported() or not port_switches(n):
         return False, "This Pi can't turn single ports off."
+    if load_power():
+        return False, "The Pi's USB power is off. Power it back on first."
     off = load_ports_off()
     if not on:
         why = port_protected(n)
         if why:
             return False, why
         if n in off:
-            return port_set(n, False), "Port %d is off." % n
+            return port_set(n, False), "Port %d's data is off." % n
         d = describe_port(n, {u["usb_port"]: u for u in usb_list()}, ports_connected())
         serials = set(d["serials"])
         # A radio that dropped off this port earlier is expected to be missing too, unless
@@ -1928,8 +1996,8 @@ def switch_port(n, on, shown=""):
             save_ports_off(off)
             port_set(n, True)
             return False, "Port %d couldn't be turned off." % n
-        wd_log("PORT OFF", "Port %d (%s) turned off from the Status page" % (n, d["name"]), pi_health())
-        return True, "Port %d is off." % n
+        wd_log("PORT OFF", "Port %d (%s): data turned off from the Status page" % (n, d["name"]), pi_health())
+        return True, "Port %d's data is off." % n
     was = off.pop(n, None)
     save_ports_off(off)
     if not port_set(n, True):
@@ -1943,16 +2011,544 @@ def switch_port(n, on, shown=""):
         if port_devices(n):
             time.sleep(2)
             break
-    restarted = []
+    apply_sockets_off()                              # a hub that comes back has all its sockets on
+    restarted = restart_radios(lambda u: port_of(u["usb_port"]) == n)
+    wd_log("PORT ON", "Port %d: data turned on from the Status page" % n, pi_health())
+    if restarted:
+        return True, "Port %d's data is on, and %s restarted." % (n, " and ".join(restarted))
+    return True, "Port %d's data is on%s." % (n, "" if port_devices(n) else ", but no device has connected")
+
+
+# ---------------------------------------------------------------- USB hubs -----
+# A hub plugged into one of the Pi's sockets is drawn next to them, with all its own sockets.
+# A 7-port hub is usually two 4-port chips, one plugged into the other inside the case; those
+# are shown as one hub. Sockets are numbered in the order the chips have them, which may run
+# either way along the case, so the page has a Flip button.
+# Turning a socket off works like a Pi port: it disconnects the data. The hub's own supply
+# usually keeps the stick powered. What's off is remembered by hub model and place on the hub,
+# so it still counts if the hub is moved to another Pi port.
+SOCKETS_OFF_FILE = os.path.join(WATCHDOG_DIR, "sockets-off.json")     # written by root only
+SOCKET_RE = re.compile(r"skyharbor-socket\.([0-9]+-[0-9]+(?:\.[0-9]+){1,6})\.(on|off)((?:\.[0-9a-f]{8}){0,20})\Z")
+
+
+def _hub_model(name):
+    path = os.path.join(USB_DEVICES, name)
+    return "%s:%s" % (read(path + "/idVendor"), read(path + "/idProduct"))
+
+
+def _hub_ports(name):
+    """How many ports a hub chip has, or 0 if this isn't a hub."""
+    path = os.path.join(USB_DEVICES, name)
+    try:
+        return min(int(read(path + "/maxchild")), 16) if read(path + "/bDeviceClass") == "09" else 0
+    except ValueError:
+        return 0
+
+
+def _hub_sockets(chip):
+    """The names a device gets in each of a hub's sockets, in order, looking through the chips inside it."""
+    out = []
+    for i in range(1, _hub_ports(chip) + 1):
+        name = "%s.%d" % (chip, i)
+        if name.count(".") < 6 and _hub_ports(name) and _hub_model(name) == _hub_model(chip):
+            out += _hub_sockets(name)
+        else:
+            out.append(name)
+    return out
+
+
+def usb_hubs():
+    """{Pi port: {"name": "1-1.2", "id": "045b:0209", "sockets": ["1-1.2.1", ...]}} for hubs plugged into the Pi."""
+    out = {}
+    for n, names in port_layout()["usb"].items() if ports_supported() else ():
+        name = names[0]
+        if _hub_ports(name):
+            out[n] = {"name": name, "id": _hub_model(name), "sockets": _hub_sockets(name)}
+    return out
+
+
+def _usb3_twin(name):
+    """Where a USB 3 device on this hub socket would be (1-1.2.3 is 2-2.3), or "" if the hub has no matching USB 3 side."""
+    n = port_of(name)
+    names = port_layout()["usb"].get(n, []) if n else []
+    if len(names) < 2 or not name.startswith(names[0] + "."):
+        return ""
+    twin = names[1] + name[len(names[0]):]
+    chip, chip3 = name.rpartition(".")[0], twin.rpartition(".")[0]
+    return twin if _hub_ports(chip3) and _hub_ports(chip3) == _hub_ports(chip) else ""
+
+
+def on_socket(dev, name):
+    """True if a USB device is on this hub socket, or on something plugged into it."""
+    return any(x and (dev == x or (dev or "").startswith(x + ".")) for x in (name, _usb3_twin(name)))
+
+
+def socket_devices(name):
+    names = [os.path.basename(d) for d in glob.glob(USB_DEVICES + "/*") if ":" not in d]
+    return sorted((x for x in names if on_socket(x, name)), key=lambda x: (x.count("."), x))
+
+
+def socket_switches(name):
+    """The files that turn a hub's socket off: its USB 2 side, then its USB 3 side if there is one."""
+    paths = []
+    for x in (name, _usb3_twin(name)):
+        if x:
+            hub, _, port = x.rpartition(".")
+            paths.append(os.path.join(USB_DEVICES, "%s:1.0/%s-port%s/disable" % (hub, hub, port)))
+    return [p for p in paths if os.path.exists(p)]
+
+
+def hub_can_switch(chip):
+    """As root: True if this hub chip says it can switch each port by itself (from its hub descriptor)."""
+    path = os.path.join(USB_DEVICES, chip)
+    code = (3 << 30) | (ctypes.sizeof(_CtrlTransfer) << 16) | (ord("U") << 8)      # USBDEVFS_CONTROL
+    try:
+        fd = os.open("/dev/bus/usb/%03d/%03d" % (int(read(path + "/busnum")), int(read(path + "/devnum"))), os.O_RDWR)
+    except (OSError, ValueError):
+        return False
+    try:
+        buf = ctypes.create_string_buffer(16)
+        fcntl.ioctl(fd, code, _CtrlTransfer(0xA0, 6, 0x2900, 0, 16, 1000, ctypes.addressof(buf)))
+        return buf.raw[1] == 0x29 and buf.raw[3] & 3 == 1
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def switchable_hubs():
+    """As root: the models of the hubs behind the Pi's ports that can switch single sockets."""
+    chips = {x.rpartition(".")[0] for h in usb_hubs().values() for x in h["sockets"]} if ports_switchable() else set()
+    can = {c: hub_can_switch(c) for c in chips}
+    return sorted({_hub_model(c) for c in chips} - {_hub_model(c) for c in chips if not can[c]})
+
+
+def load_sockets_off():
+    """[{"hub", "at", "port", "name", "pic", "serials"}] for the hub sockets turned off from the page."""
+    data = _load_json(SOCKETS_OFF_FILE)
+    if not isinstance(data, list) or not ports_switchable():
+        return []
+    return [e for e in data if isinstance(e, dict) and isinstance(e.get("hub"), str) and isinstance(e.get("at"), str)]
+
+
+def save_sockets_off(off):
+    os.makedirs(WATCHDOG_DIR, exist_ok=True)
+    os.chmod(WATCHDOG_DIR, 0o755)
+    with open(SOCKETS_OFF_FILE + ".new", "w") as f:
+        json.dump(off, f)
+    os.chmod(SOCKETS_OFF_FILE + ".new", 0o644)
+    os.replace(SOCKETS_OFF_FILE + ".new", SOCKETS_OFF_FILE)
+
+
+def socket_path(entry, hubs=None):
+    """Where a saved socket is now, such as 1-1.2.1.3, or "" if its hub isn't plugged in. The hub
+    counts wherever it is, unless there are two of that model: then only the one on the same port."""
+    hubs = usb_hubs() if hubs is None else hubs
+    same = {n: h for n, h in hubs.items() if h["id"] == entry["hub"]}
+    h = same.get(entry.get("port")) or (next(iter(same.values())) if len(same) == 1 else None)
+    name = h["name"] + entry["at"] if h else ""
+    return name if h and name in h["sockets"] else ""
+
+
+def find_socket(name):
+    """The hub (with its Pi port as "port") that has this socket, or None."""
+    return next((dict(h, port=n) for n, h in usb_hubs().items() if name in h["sockets"]), None)
+
+
+def socket_protected(name):
+    why = protected(lambda part: on_socket(part, name))
+    return why.replace("this port", "this socket")
+
+
+def _set_switches(paths, on):
+    want, ok = "0" if on else "1", True
+    for p in paths:
+        try:
+            if read(p) != want:
+                _write_switch(p, want)
+            ok = ok and read(p) == want
+        except OSError:
+            ok = False
+    return bool(paths) and ok
+
+
+def apply_sockets_off():
+    """As root: turn off again the hub sockets that were off. They come back on with a reboot, a
+    power cycle, or when the hub is replugged."""
+    hubs = usb_hubs()
+    for e in load_sockets_off():
+        name = socket_path(e, hubs)
+        if not name:
+            continue
+        why = socket_protected(name)
+        if why:
+            print("socket %s left on: %s" % (name, why))
+        elif not _set_switches(socket_switches(name), False):
+            print("socket %s couldn't be turned off" % name)
+
+
+def hubs_data(radios, cards, switch, ports_off=(), power=None):
+    """For the status page: each hub with its sockets. A hub that's away because its power or its
+    port's data is off is shown as it was, with "gone" set."""
+    out, hubs = [], usb_hubs()
+    off = {socket_path(e, hubs): e for e in load_sockets_off()}
+    can = (_load_json(WATCHDOG_STATUS) or {}).get("hub_switch") or []
+    saved = load_settings().get("hubs")
+    saved = saved if isinstance(saved, dict) else {}
+    for n, h in hubs.items():
+        sockets = []
+        for i, name in enumerate(h["sockets"], 1):
+            devs, e = socket_devices(name), off.get(name)
+            d = describe_devices(devs, radios)
+            if e and not devs:
+                d.update(name=e.get("name") or "Nothing found", pic=e.get("pic") or "Empty",
+                         serial=(e.get("serials") or [""])[0], text="Data turned off from this page")
+            elif e:
+                d["text"] = socket_protected(name) or "Being turned off"
+            else:
+                radio_state(d, cards)
+            chip = name.rpartition(".")[0]
+            sockets.append({"n": i, "usb_port": name, "name": d["name"], "pic": d["pic"], "serial": d["serial"], "kind": d["kind"],
+                            "text": d["text"], "id": devices_id(devs), "on": not e, "used": bool(devs),
+                            "warn": d.get("warn", "").replace("this port", "this socket"),
+                            "locked": "" if e or not switch else socket_protected(name),
+                            "can": bool(switch and restart_ready() and _hub_model(chip) in can and socket_switches(name))})
+        mine = saved.get(h["id"])
+        mine = mine if isinstance(mine, dict) else {}
+        try:                                        # the hub's own word for it, which isn't always right
+            says = bool(int(read(os.path.join(USB_DEVICES, h["name"], "bmAttributes")), 16) & 0x40)
+        except ValueError:
+            says = False
+        out.append({"port": n, "id": h["id"], "sockets": sockets, "flip": mine.get("flip") is True, "gone": False,
+                    "own": mine["own"] if isinstance(mine.get("own"), bool) else says})
+        _seen["hubs"][n] = out[-1]
+    for n, h in list(_seen["hubs"].items()):
+        if n in hubs:
+            continue
+        if not power and n not in ports_off:
+            del _seen["hubs"][n]                    # it was unplugged
+            continue
+        out.append(dict(h, gone=True, sockets=[dict(x, kind="empty" if x["kind"] == "empty" else "bad", id="",
+                                                    text="No power" if power else "Offline") for x in h["sockets"]]))
+    return sorted(out, key=lambda h: h["port"])
+
+
+def usb_place(usb_port, hubs):
+    """Where a radio is in words, such as "Port 4" or "Hub, socket 3", or "" if this Pi isn't drawn."""
+    n = port_of(usb_port)
+    if not n:
+        return ""
+    if n in hubs:
+        i = next((i for i, x in enumerate(hubs[n]["sockets"], 1) if on_socket(usb_port, x)), 0)
+        if i:
+            return "Hub%s, socket %d" % (" on port %d" % n if len(hubs) > 1 else "", i)
+    return "Port %d" % n
+
+
+def moved_hint(off, radios):
+    """If every radio has gone and some Pi ports are off, the hub may have been moved to one of those."""
+    serials = {d["serial"] for d in DONGLES}
+    if not off or load_power() or not serials - off_serials() or serials & {u["eff"] for u in radios.values()}:
+        return ""
+    names = [str(n) for n in sorted(off)]
+    return "No radios found. Did you move the hub or a stick? %s set to Data Off." % (
+        "Port %s is" % names[0] if len(names) == 1 else "Ports %s and %s are" % (", ".join(names[:-1]), names[-1]))
+
+
+def save_hub(hub, key, value):
+    """The page's Flip button and "own power supply" box. Returns (http status, message)."""
+    if key not in ("flip", "own") or not isinstance(value, bool) or hub not in {h["id"] for h in usb_hubs().values()}:
+        return 400, "Unknown request"
+    try:
+        settings = load_settings()
+        hubs = settings.get("hubs") if isinstance(settings.get("hubs"), dict) else {}
+        hubs[hub] = dict(hubs[hub] if isinstance(hubs.get(hub), dict) else {}, **{key: value})
+        settings["hubs"] = hubs
+        save_settings(settings)
+    except OSError:
+        return 503, "Couldn't save the setting"
+    return 200, "Saved"
+
+
+def request_socket(name, on, shown=""):
+    """Like request_port(), for a hub's socket such as 1-1.2.1.3."""
+    if not find_socket(name):
+        return 400, "Unknown socket"
+    if not ports_switchable() or not socket_switches(name):
+        return 503, "This hub can't turn single sockets off"
+    if not restart_ready():
+        return 503, "The port buttons aren't set up on this Pi yet"
+    if not on and socket_protected(name):
+        return 409, socket_protected(name)
+    req = "skyharbor-socket.%s.%s" % (name, "on" if on else "off" + ("." + shown if shown else ""))
+    if not SOCKET_RE.match(req):
+        return 400, "Unknown request"
+    if not on and newly_there(devices_id(socket_devices(name)), shown):
+        return 409, "What's plugged into this socket has changed, so it was left on. Check it and try again."
+    return _port_request(req, "Turning the socket's data %s..." % ("on" if on else "off"))
+
+
+def switch_socket(name, on, shown=""):
+    """Root helper: like switch_port(), for a hub's socket. Returns (ok, message)."""
+    hub = find_socket(name)
+    paths = socket_switches(name) if hub and ports_switchable() else []
+    if not paths:
+        return False, "That socket can't be turned off."
+    if load_power():
+        return False, "The Pi's USB power is off. Power it back on first."
+    label = "Hub socket %d" % (hub["sockets"].index(name) + 1)
+    off = load_sockets_off()
+    mine = [e for e in off if socket_path(e) == name]
+    rest = [e for e in off if e not in mine]
+    if not on:
+        if mine:
+            return _set_switches(paths, False), "%s's data is off." % label
+        why = socket_protected(name)
+        if why:
+            return False, why
+        if not hub_can_switch(name.rpartition(".")[0]):
+            return False, "This hub can't turn single sockets off."
+        devs = socket_devices(name)
+        d = describe_devices(devs, {u["usb_port"]: u for u in usb_list()})
+        serials, here = set(d["serials"]), {u["eff"] for u in usb_list()}
+        for s, last in ((_load_json(WATCHDOG_STATE) or {}).get("ports") or {}).items():
+            if on_socket(last, name) and s not in here and not devs:         # it dropped off here earlier
+                serials.add(s)
+        if newly_there(devices_id(socket_devices(name)), shown):
+            return False, "What's plugged into this socket has changed, so it was left on. Check it and try again."
+        # Remember it first, so the watchdog never takes this for a dropped radio.
+        save_sockets_off(rest + [{"hub": hub["id"], "at": name[len(hub["name"]):], "port": hub["port"], "since": time.time(),
+                                  "name": d["name"], "pic": d["pic"], "serials": sorted(serials)}])
+        ok = _set_switches(paths, False)
+        time.sleep(2)
+        if not ok or socket_devices(name):           # some hubs only say they can
+            save_sockets_off(rest)
+            _set_switches(paths, True)
+            return False, "%s couldn't be turned off. This hub may not support it." % label
+        wd_log("PORT OFF", "%s (%s): data turned off from the Status page" % (label, d["name"]), pi_health())
+        return True, "%s's data is off." % label
+    save_sockets_off(rest)
+    if not _set_switches(paths, True):
+        save_sockets_off(off)
+        _set_switches(paths, not mine)
+        return False, "%s couldn't be turned on." % label
+    for _ in range(10):
+        time.sleep(1)
+        if socket_devices(name):
+            time.sleep(2)
+            break
+    restarted = restart_radios(lambda u: on_socket(u["usb_port"], name))
+    wd_log("PORT ON", "%s: data turned on from the Status page" % label, pi_health())
+    if restarted:
+        return True, "%s's data is on, and %s restarted." % (label, " and ".join(restarted))
+    return True, "%s's data is on%s." % (label, "" if socket_devices(name) else ", but no device has connected")
+
+
+def restart_radios(which):
+    """As root: restart the programs of the plugged-in radios that which() picks. Returns their names."""
+    done = []
     for u in usb_list():
         d = _job_for(u["eff"])
-        if port_of(u["usb_port"]) == n and d and d.get("service") and _svc_enabled(d["service"]):
+        if d and which(u) and d.get("service") and d["name"] not in done and _svc_enabled(d["service"]):
             if _restart(d["service"]) == "ok":
-                restarted.append(d["name"])
-    wd_log("PORT ON", "Port %d turned on from the Status page" % n, pi_health())
-    if restarted:
-        return True, "Port %d is on, and %s restarted." % (n, " and ".join(restarted))
-    return True, "Port %d is on%s." % (n, "" if port_devices(n) else ", but no device has connected")
+                done.append(d["name"])
+    return done
+
+
+# ---------------------------------------------------------------- USB power ----
+# "Power off" on the Status page cuts the power to all four of a Pi 4's sockets (they share one
+# switch), which is what a hung stick needs. A hub with its own supply keeps its sticks powered,
+# so then the person switches the hub off as well while the Pi's side is off, and presses Done.
+# USB must never stay off by accident, so three things turn it back on: Done, a systemd timer set
+# before the power goes off, and the watchdog. It's also back on after a reboot. POWER_FILE says
+# it's off; its times are seconds since boot, which setting the clock doesn't change.
+POWER_FILE = "/run/skyharbor/usb-power.json"      # written by root only; gone after a reboot
+POWER_RESULT = "power-result.json"
+POWER_REQUEST = re.compile(r"skyharbor-usbpower\.(off|on|cycle)\Z")
+POWER_LIMIT = 600                 # USB comes back on by itself after this many seconds
+POWER_CYCLE_OFF = 30              # how long it's off when the Pi does it all by itself
+POWER_TIMER = "skyharbor-usb-power-on"
+_power = {"requested": 0.0}
+
+
+def load_power():
+    """{"until", "auto", "services", "serials"} while the Pi's USB power is off, else None."""
+    data = _load_json(POWER_FILE)
+    return data if isinstance(data, dict) and isinstance(data.get("until"), (int, float)) else None
+
+
+def power_blocked():
+    """Why the Pi's USB power can't be cut, or ""."""
+    if not ports_supported() or not ports_switchable():
+        return "SkyHarbor can only cut USB power on a Raspberry Pi 4 Model B."
+    if not shutil.which("uhubctl"):
+        return "This needs uhubctl. On the Pi, run: sudo apt install uhubctl"
+    if usb_storage_in_use():
+        return "This Pi runs from a USB drive, so its USB power stays on."
+    for n in port_layout()["usb"]:
+        if port_protected(n):
+            return port_protected(n).replace("this port", "port %d" % n).replace("so it stays", "so USB power stays")
+    return ""
+
+
+def _power_result():
+    r = _load_json(os.path.join(RUN_DIR, POWER_RESULT))
+    return r if isinstance(r, dict) and time.time() - r.get("time", 0) < 600 else None
+
+
+def _power_busy(result):
+    asked = _power["requested"]
+    return time.time() - asked < 150 and not (result and result.get("time", 0) >= asked)
+
+
+def power_data():
+    st, result, why = load_power(), _power_result(), power_blocked()
+    return {"on": not st, "auto": bool(st and st.get("auto")), "left": max(0, round(st["until"] - time.monotonic())) if st else None,
+            "can": not why and restart_ready(), "why": why, "busy": _power_busy(result), "result": result}
+
+
+def request_power(action):
+    """Returns (http status, message)."""
+    if action not in ("off", "on", "cycle"):
+        return 400, "Unknown request"
+    if not restart_ready():
+        return 503, "The power button isn't set up on this Pi yet"
+    if action != "on":
+        if load_power():
+            return 409, "The Pi's USB power is already off"
+        if power_blocked():
+            return 409, power_blocked()
+    with lock:
+        if _power_busy(_power_result()):
+            return 429, "Still switching USB power; try again in a moment"
+        before, _power["requested"] = _power["requested"], time.time()
+    try:
+        open(os.path.join(RESTART_DIR, "skyharbor-usbpower." + action), "w").close()
+    except OSError:
+        _power["requested"] = before
+        return 503, "Couldn't pass the request on"
+    return 200, "Turning the Pi's USB power %s..." % ("on" if action == "on" else "off")
+
+
+def _set_power_timer(on):
+    """Set (or stop) the systemd timer that turns USB power back on. Returns True if it took."""
+    subprocess.run(["systemctl", "stop", POWER_TIMER + ".timer"], capture_output=True, timeout=30)
+    if not on:
+        return True
+    subprocess.run(["systemctl", "reset-failed", POWER_TIMER + ".service"], capture_output=True, timeout=30)
+    r = subprocess.run(["systemd-run", "--quiet", "--collect", "--unit", POWER_TIMER, "--on-active=%d" % POWER_LIMIT,
+                        "--timer-property=AccuracySec=5s", "/usr/bin/python3", INSTALLED_FILE, "--usb-power-on"],
+                       capture_output=True, timeout=30)
+    return r.returncode == 0
+
+
+def _save_power(st):
+    os.makedirs(os.path.dirname(POWER_FILE), mode=0o755, exist_ok=True)
+    with open(POWER_FILE + ".new", "w") as f:
+        json.dump(st, f)
+    os.chmod(POWER_FILE + ".new", 0o644)
+    os.replace(POWER_FILE + ".new", POWER_FILE)
+
+
+def _switch_power(on):
+    """uhubctl for all of the Pi's sockets. On: parents first, with a second try."""
+    targets, _ = usb_targets(_model(), set())
+    ok = bool(targets)
+    for t in targets if on else reversed(targets):
+        done = _uhubctl(t, "on" if on else "off")
+        if not done and on:
+            time.sleep(3)
+            done = _uhubctl(t, "on")
+        ok = ok and done
+    if on:
+        return ok or any(port_devices(n) for n in port_layout()["usb"])
+    for _ in range(5):                   # what counts is that everything has gone
+        time.sleep(1)
+        if not any(port_devices(n) for n in port_layout()["usb"]):
+            return ok
+    return False
+
+
+def power_off(auto=False):
+    """As root: cut the Pi's USB power. Returns (ok, message)."""
+    if load_power():
+        return True, "The Pi's USB power is off."
+    why = power_blocked()
+    if why:
+        return False, why
+    here = {u["eff"] for u in usb_list()}
+    jobs = [d for d in DONGLES if d["serial"] in here]
+    if not _set_power_timer(True):       # without a way back on by itself, don't start
+        return False, "Couldn't set the timer that turns USB power back on, so it was left on."
+    _save_power({"until": time.monotonic() + POWER_LIMIT, "auto": auto, "serials": [d["serial"] for d in jobs],
+                 "services": [d["service"] for d in jobs if d.get("service") and _svc_enabled(d["service"])]})
+    for d in jobs:
+        if d.get("service"):
+            subprocess.run(["systemctl", "stop", d["service"]], capture_output=True, timeout=60)
+    if not _switch_power(False):
+        power_on("because it couldn't all be turned off")
+        return False, "The Pi's USB power couldn't be cut, so it's back on."
+    wd_log("USB POWER OFF", "The Pi's USB power was cut from the Status page", pi_health())
+    return True, "The Pi's USB power is off."
+
+
+def power_on(why=""):
+    """As root: turn USB power back on, wait for the radios and restart their programs. Returns a result for the page."""
+    st = load_power()
+    if not st:
+        return {"action": "on", "ok": True, "message": "The Pi's USB power is on.", "back": [], "missing": []}
+    if not _switch_power(True):
+        # The file stays, so the watchdog tries again within a minute.
+        _save_power(dict(st, until=time.monotonic()))
+        print("USB power couldn't be turned on")
+        return {"action": "on", "ok": False, "back": [], "missing": [],
+                "message": "USB power didn't come back on. SkyHarbor tries again every minute. A reboot also turns it on."}
+    time.sleep(3)
+    apply_ports_off()                    # turning the power on also connects the ports that were off
+    want = set(st.get("serials") or []) - off_serials()
+    for _ in range(25):
+        if want <= {u["serial"] for u in usb_list()}:
+            break
+        time.sleep(1)
+    apply_ports_off()                    # and again, now that a hub has had time to come back
+    time.sleep(2)
+    here = {u["serial"] for u in usb_list()}
+    for d in DONGLES:
+        if d.get("service") in (st.get("services") or []):
+            _restart(d["service"])
+    os.unlink(POWER_FILE)
+    _set_power_timer(False)
+    name = {d["serial"]: d["name"] for d in DONGLES}
+    back, missing = ([name.get(s, s) for s in st.get("serials") or [] if s in want and (s in here) == x] for x in (True, False))
+    wd_log("USB POWER ON", "The Pi's USB power is back on%s%s" % (
+        " " + why if why else "", "; still missing: " + ", ".join(missing) if missing else ""), pi_health())
+    return {"action": "on", "ok": not missing, "back": back, "missing": missing, "message": "The Pi's USB power is on."}
+
+
+def power_cycle():
+    """As root: the whole thing, for sticks that get their power only from the Pi."""
+    ok, message = power_off(auto=True)
+    if not ok:
+        return {"action": "off", "ok": False, "message": message}
+    try:
+        time.sleep(POWER_CYCLE_OFF)
+    finally:
+        result = power_on()
+    return result
+
+
+def power_request(action):
+    """Root helper: do what the page asked, and leave the result for it."""
+    try:
+        if action == "off":
+            ok, message = power_off()
+            result = {"action": "off", "ok": ok, "message": message}
+        else:
+            result = power_cycle() if action == "cycle" else power_on()
+    except Exception as e:
+        result = {"action": action, "ok": False, "message": "Couldn't switch USB power (%s)." % e.__class__.__name__}
+    print("usb power:", result["message"])
+    write_radio_result(result, POWER_RESULT)
 
 
 def _model():
@@ -2115,6 +2711,40 @@ def watch_shared(st, d, usb, need, warn):
         shared.pop(s, None)
 
 
+QUIET_KEYS = {"dump1090-fa": "1090", "ais-catcher": "AIS", "dump978-fa": "978", APRS_SERVICE: "APRS"}
+STOPPED_CHECKS = 3                # checks (minutes) a radio's program must be down before the alert
+
+
+def watch_trouble(st, c, d, plugged, cards, warn, good):
+    """Alert once if a plugged-in radio's program won't stay up, or it stopped hearing anything, and
+    once more when that's over. Every radio gets this. A radio that has gone has its own alert, and
+    one that hasn't heard anything since the Status page started isn't judged."""
+    s, unit, trouble = d["serial"], d.get("service"), st.setdefault("trouble", {})
+    if not unit or s not in plugged or plugged[s]["pending"] or not _svc_enabled(unit):
+        trouble.pop(s, None)
+        return
+    m, name = trouble.setdefault(s, {"down": 0, "told": ""}), "%s %s" % (d.get("name", "radio"), d.get("band", ""))
+    if _svc_state(unit) != "active":
+        m["down"] += 1
+        if m["down"] >= STOPPED_CHECKS and m["told"] != "stopped":
+            m["told"] = "stopped"
+            warn("STOPPED", "%s isn't running" % d.get("name", "radio"),
+                 "%s is plugged in, but its program %s won't stay running" % (name, unit), True)
+        return
+    m["down"] = 0
+    age, limit = (cards.get(s) or {}).get("last_age"), wd_num(c, "QUIET_ALERT_MINUTES_" + QUIET_KEYS[unit]) * 60 if unit in QUIET_KEYS else 0
+    if m["told"] == "stopped":
+        m["told"] = ""
+        good("%s is running again" % name)
+    elif age is not None and limit > 0 and age >= limit and not m["told"]:
+        m["told"] = "quiet"
+        warn("QUIET", "%s hears nothing" % d.get("name", "radio"),
+             "%s has heard nothing for %d minutes. Check its antenna and cable" % (name, age // 60), True)
+    elif m["told"] == "quiet" and age is not None and (age < limit or limit <= 0):
+        m["told"] = ""
+        good("%s is hearing traffic again" % name)
+
+
 def watchdog():
     """One check (run once a minute as root by skyharbor-watchdog.timer)."""
     if os.geteuid() != 0:
@@ -2122,6 +2752,15 @@ def watchdog():
     held = radio_lock(wait=False)        # noqa: F841 (kept open until this check ends)
     if not held:
         print("a dongle is being set up; skipping this check")
+        return
+    power = load_power()
+    if power and time.monotonic() < power["until"] + 60:      # off on purpose; the timer turns it on
+        summary = _load_json(WATCHDOG_STATUS)
+        if isinstance(summary, dict):
+            _save_status(dict(summary, last_run=time.time(), paused=True))
+        return
+    if power:
+        print("usb power:", power_on("because it had been off too long")["message"])
         return
     c = wd_conf()
     os.makedirs(WATCHDOG_DIR, exist_ok=True)
@@ -2162,9 +2801,10 @@ def watchdog():
     try:                                 # first, so a port that's off never counts as a dropped radio
         apply_ports_off()
         connected = sorted(ports_connected()) if ports_supported() else []
+        chips = switchable_hubs()
     except Exception as e:               # never let the port buttons stop the watchdog
         print("ports: %r" % e)
-        connected = []
+        connected, chips = [], []
     usb = radios()
     try:
         forget_moved(usb)
@@ -2290,6 +2930,16 @@ def watchdog():
                         wd_log("RESTART", "%s heard nothing for %d min with its radio plugged in: %s"
                                % (unit, age // 60, res), hl())
 
+        try:
+            cards = _page_cards()
+            for d in DONGLES:
+                def good(text, d=d):
+                    wd_log("BACK", text, hl())
+                    wd_alert(c, "%s is OK again" % d.get("name", "radio"), text + ".")
+                watch_trouble(st, c, d, usb, cards, warn, good)
+        except Exception as e:           # never let this stop the check from being saved
+            print("alerts: %r" % e)
+
     with open(WATCHDOG_STATE + ".new", "w") as f:
         json.dump(st, f)
     os.replace(WATCHDOG_STATE + ".new", WATCHDOG_STATE)
@@ -2299,9 +2949,13 @@ def watchdog():
                "shared_ethernet": shared_ethernet(_model()),
                "missing": sorted(s for s, m in st["missing"].items() if m.get("alerted")),
                "off": [d.get("name", d["serial"]) for d in DONGLES if d["serial"] in off and d["serial"] not in usb],
-               "connected": connected,
+               "connected": connected, "hub_switch": chips,
                "cycles": max((m["cycles"] for m in gone if m["gave_up"]), default=0),
                "gave_up": any(m["gave_up"] for m in gone)}
+    _save_status(summary)
+
+
+def _save_status(summary):
     with open(WATCHDOG_STATUS + ".new", "w") as f:
         json.dump(summary, f)
     os.chmod(WATCHDOG_STATUS + ".new", 0o644)
@@ -2387,7 +3041,8 @@ WantedBy=timers.target
     # Ports turned off on the Status page: off again after a reboot (does nothing if there are none).
     "/etc/systemd/system/skyharbor-ports.service": """[Unit]
 Description=Turn off the USB ports that were turned off on SkyHarbor's Status page
-ConditionPathExists=/var/lib/skyharbor-watchdog/ports-off.json
+ConditionPathExists=|/var/lib/skyharbor-watchdog/ports-off.json
+ConditionPathExists=|/var/lib/skyharbor-watchdog/sockets-off.json
 
 [Service]
 Type=oneshot
@@ -2556,6 +3211,8 @@ def update_loop():
 def request_update():
     if not update_available():
         return 409, "SkyHarbor is already up to date"
+    if load_power():
+        return 409, "The Pi's USB power is off. Power it back on first."
     if not restart_ready():
         return 503, "Updating from the page isn't set up on this Pi yet"
     with lock:
@@ -2580,6 +3237,9 @@ def update_info():
 
 def install_update():
     """Root helper: replace sdr_status.py with the newest from GitHub, roll back if it fails."""
+    if load_power():                       # an older version put back couldn't turn it on again
+        print("update: not while the Pi's USB power is off")
+        return
     req = urllib.request.Request(update_src() + "sdr_status.py", headers={"User-Agent": USER_AGENT})
     with urllib.request.urlopen(req, timeout=60) as r:
         text = r.read(5000000).decode("utf-8")
@@ -3384,21 +4044,39 @@ font:600 14px system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;cursor:pointe
 .pulse{animation:p 1s ease-out}
 @keyframes p{from{background:#3a4a3a}to{background:transparent}}
 #others{padding:10px 16px 0;color:var(--amber)}
-#ports{margin:0 12px;background:var(--card);border-radius:12px;padding:20px;display:flex;flex-wrap:wrap;align-items:center;gap:12px 28px}
-#ports .pic{flex:1 1 380px;min-width:0;max-width:640px;margin:0 auto}
-#ports svg{display:block;width:100%;height:auto;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
-#ports .rows{flex:1 1 420px;min-width:0}
-.port{display:flex;flex-wrap:wrap;align-items:center;gap:10px 16px;padding:14px 0;border-top:1px solid #2c343d}
-.port:first-child{border-top:none}
-.port .n{flex:none;width:40px;height:40px;border-radius:8px;border:3px solid;display:flex;align-items:center;justify-content:center;font-size:19px;font-weight:700}
-.port .what{flex:1 1 170px;min-width:0;overflow-wrap:anywhere}
-.port .nm{font-size:18px;font-weight:700}
-.port .sub{color:#a3afbb;font-size:14px;margin-top:3px}
-.port .rs{min-height:44px;min-width:104px}
-.port .ask{flex:1 1 100%;display:flex;flex-wrap:wrap;align-items:center;gap:10px;background:var(--bg);border-radius:8px;padding:12px 14px}
-.port .ask span{flex:1 1 200px;font-size:15px}
+#ports{margin:0 12px;background:var(--card);border-radius:12px;padding:18px 20px}
+#ports .wide{overflow-x:auto}
+#ports .stage{position:relative;margin:0 auto}
+#ports .stage>*{position:absolute}
+#ports .pair,#ports .hubcase{background:#b9bfc6;border-radius:6px;padding:8px;display:flex;flex-direction:column;gap:6px}
+#ports .hubcase{border-radius:8px;padding:10px;flex-flow:row wrap}
+#ports .sock{width:100px;height:116px;background:#0c0f12;border:4px solid;border-radius:5px;padding:5px 6px 6px;text-align:center;font-size:13px;overflow:hidden}
+#ports .tab{height:8px;border-radius:2px;margin-bottom:4px;background:#4a525b}
+#ports .tab.blue{background:#2f9be8}
+#ports .num{line-height:15px;color:#a3afbb}
+#ports .nm{font-size:17px;line-height:20px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#ports .how{line-height:16px;font-weight:600;white-space:nowrap}
+.data{margin-top:4px;width:100%;height:26px;padding:0;border:0;border-radius:5px;font:600 13px system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:var(--green);color:#06210f;cursor:pointer}
+.data.off{background:#c93a30;color:#fff}
+.data:disabled{opacity:.5;cursor:default}
+#ports .net{background:#b9bfc6;border-radius:6px;padding:14px 10px}
+#ports .net div{height:100%;background:#0c0f12;border-radius:3px;display:flex;align-items:center;justify-content:center;color:#c3ccd5;font-size:15px;font-weight:600}
+#ports .power{border:2px solid;border-radius:8px;padding:7px 8px 8px;text-align:center;font-size:14px;font-weight:600;line-height:18px}
+#ports .power b{display:block;font-size:18px;line-height:24px}
+#ports .power .rs{width:100%;padding:0;margin-top:4px;min-height:44px}
+#ports .hubhead{display:flex;align-items:center;gap:12px}
+#ports .hubhead h3{margin:0;font-size:20px}
+#ports .sub{color:#a3afbb;font-size:14px}
+#ports .own{display:flex;align-items:flex-start;gap:12px;margin-top:14px;cursor:pointer;font-size:15px}
+#ports .own input{width:20px;height:20px;margin:1px 0 0;accent-color:#2fc4a8;flex:none}
+#ports .note{margin-top:10px;font-size:14px;color:#c3ccd5}
+.ask{display:flex;flex-wrap:wrap;align-items:center;gap:12px;background:var(--bg);border:1px solid #3a4654;border-radius:8px;padding:14px 16px;margin-top:14px;line-height:1.45}
+.ask>div{flex:1 1 360px;min-width:0}
+.ask b{font-size:17px}.ask ol{margin:6px 0;padding-left:22px}
+.ask .rs{min-height:44px}
+.ask.amber{background:#2a2616;border-color:var(--amber)}.ask.green{background:#16261c;border-color:var(--green)}.ask.red{background:#2c1716;border-color:var(--red)}
 .rs.danger{background:#c93a30;border-color:#c93a30;color:#fff}
-#ports .rs:focus-visible{outline:3px solid var(--link);outline-offset:2px}
+#ports button:focus-visible,#ports input:focus-visible{outline:3px solid var(--link);outline-offset:2px}
 .grid{padding:0 12px;display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(260px,1fr))}
 a.tile{display:block;background:var(--card);border-radius:12px;padding:14px 16px;color:var(--txt);
 text-decoration:none;border:2px solid transparent}
@@ -3500,7 +4178,7 @@ function renderStatus(){
     <div class="row"><span>Last message</span><span>${ago(d.last_age)}</span></div>
     ${extra}
     <div class="row"><span>Serial</span><span class="mono">${esc(d.serial)}</span></div>
-    <div class="row"><span>USB port</span><span class="mono">${d.usb_port?esc(d.usb_port):'-'}</span></div>
+    <div class="row"><span>USB</span><span title="${esc(d.usb_port || '')}">${esc(d.usb_place || d.usb_port || '-')}</span></div>
     <div class="row"><span>Service</span><span>${esc(d.service)}: ${esc(d.service_state)}</span></div>
     ${btn ? `<div class="acts">${btn}</div>` : ''}
    </div></section>`}).join('') + droneCard(j.drones);
@@ -3628,81 +4306,159 @@ async function tick(){
 async function tickHome(){
  try{const r=await fetch('/home.json',{cache:'no-store'}); H = await r.json(); renderHome();}catch(e){}
 }
-let P = null, portAsk = null, portMsg = null, portHtml = '';
+let P = null, portAsk = null, portMsg = null, portHtml = '', powerAsk = false, seenResult = 0, sending = false;
 // The network port is on the right of a Pi 4 and on the left of a Pi 2, 3 and 5.
-const PORT_AT = {right:{pair:[220, 34], lan:0}, left:{pair:[248, 434], lan:-380}};
+const PORT_AT = {right:{near:122, far:0, net:244}, left:{near:122, far:244, net:0}};
 const PORT_COLOR = {ok:'#4cce78', bad:'#f0b040', empty:'#a3afbb', other:'#7cc4ff'};
+const PER_ROW = 7;
+const all = j => j.ports.map(p => ({...p, key:'p' + p.n, what:'Pi port ' + p.n, can:j.can && !p.locked}))
+ .concat(...j.hubs.map(h => h.sockets.map(x => ({...x, key:'s' + x.usb_port, what:`Hub on port ${h.port}, socket ${x.n}`, blue:true, hub:h, can:x.can && !x.locked}))));
+function how(p, j){                       // a few words that fit in the socket
+ if(j.power && !j.power.on) return 'No power';
+ if(p.pic === 'Empty') return 'No device';
+ if(!p.on || (p.hub && p.hub.gone)) return 'Offline';
+ if(p.pic === 'Hub'){ const h = j.hubs.find(h => h.port === p.n), n = h && !p.hub ? h.sockets.filter(x => x.used).length : 0; return n ? n + ' in use' : 'Connected'; }
+ return {'Receiving':'Receiving', 'No signal':'No signal', 'Waiting for a replug':'Replug it', "Its decoder isn't running":'Not running', 'Set it up in Radio setup':'No job yet'}[p.text]
+  || (p.pic === 'Unknown' ? 'No answer' : 'Connected');
+}
+function sock(p, j){
+ const off = !p.on, noPower = j.power && !j.power.on, away = noPower || (p.hub && p.hub.gone), empty = p.pic === 'Empty';
+ const color = off || (away && !empty) ? '#ff8a80' : PORT_COLOR[p.kind], busy = j.busy || sending || away || (j.power && j.power.busy);
+ const btn = p.can ? `<button type="button" class="data${off ? ' off' : ''}" data-key="${esc(p.key)}" data-do="toggle" aria-label="${esc(p.what)}, ${esc(empty ? 'empty' : p.name)}: data ${off ? 'off. Turn it on' : 'on. Turn it off'}"${busy ? ' disabled' : ''}>Data ${off ? 'Off' : 'On'}</button>` : '';
+ return `<div class="sock" style="border-color:${color}${off || (away && !empty) ? ';border-style:dashed' : ''}" title="${esc(p.what + ': ' + p.name + (p.serial ? ', serial ' + p.serial : '') + ', ' + p.text)}">
+  <div class="tab${p.blue ? ' blue' : ''}"></div><div class="num">${p.n}</div><div class="nm"${empty ? ' style="color:#a3afbb"' : ''}>${esc(p.pic)}</div>
+  <div class="how" style="color:${color}">${how(p, j)}</div>${btn}</div>`;
+}
+function portPic(j, items){
+ const at = PORT_AT[j.lan], TOP = 14, col = (x, ns) => `<div class="pair" style="left:${x}px;top:${TOP}px">${ns.map(n => sock(items.find(p => p.key === 'p' + n), j)).join('')}</div>`;
+ const pw = j.power, on = !pw || pw.on, rows = h => Math.ceil(h.sockets.length / PER_ROW);
+ let y = 0, right = '', wires = '';
+ j.hubs.forEach((h, i) => {
+  const height = 20 + rows(h) * 122 - 6, mid = y + 118 + TOP + height / 2, low = h.port % 2 === 0, x = (h.port < 3 ? at.near : at.far) + 58, lane = 388 - i * 9;
+  const dead = !on || h.gone, list = items.filter(p => p.hub === h);
+  if(h.flip) list.reverse();
+  wires += `<path d="M${x} ${low ? TOP + 246 : TOP + 6}V${low ? 278 + TOP + i * 9 : 5 + i * 4}H${lane}V${mid}H406" fill="none" stroke="${dead ? '#ff8a80' : '#7cc4ff'}" stroke-width="6" stroke-linejoin="round"/>`;
+  right += `<div class="hubhead" style="left:404px;top:${y + TOP}px;width:756px;height:106px"><div style="flex:1"><h3>USB hub on port ${h.port}</h3>
+    <div class="sub">${h.sockets.length} sockets · ${h.sockets.filter(x => x.used).length} in use${h.own ? ' · has its own power' : ''}</div></div>
+    <button type="button" class="rs" data-key="flip${h.port}" data-hub="${esc(h.id)}" data-do="flip" data-value="${!h.flip}">Flip</button></div>
+   <div class="hubcase" style="left:404px;top:${y + 118 + TOP}px;width:756px">${list.map(p => sock(p, j)).join('')}</div>`;
+  y += 118 + height + 40;
+ });
+ const h = Math.max(296 + j.hubs.length * 9, y + TOP), w = j.hubs.length ? 1160 : 360;
+ const box = pw ? `<div class="power" style="left:${at.net}px;top:${TOP}px;width:116px;height:112px;border-color:${on ? '#4cce78' : '#ff8a80'}">Pi USB power<b style="color:${on ? '#4cce78' : '#ff8a80'}">${on ? 'On' : 'Off'}</b>
+   <button type="button" class="rs" data-key="power" data-do="${on ? 'askpower' : 'poweron'}"${pw.busy || sending || (on && !pw.can) || pw.auto ? ' disabled' : ''}>${on ? 'Power off' : 'Power on'}</button></div>` : '';
+ return `<div class="wide"><div class="stage" style="width:${w}px;height:${h}px"><div style="left:0;top:${TOP + 254}px;width:360px;height:12px;border-radius:4px;background:#2c8f4e"></div>
+  ${col(at.near, [1, 2])}${col(at.far, [3, 4])}<div class="net" style="left:${at.net}px;top:${TOP + 120}px;width:116px;height:134px"><div>Network</div></div>${box}
+  <svg aria-hidden="true" width="410" height="${h}" style="left:0;top:0;pointer-events:none">${wires}</svg>${right}</div></div>`;
+}
+const list = xs => xs.length < 2 ? xs.join('') : xs.slice(0, -1).join(', ') + ' and ' + xs[xs.length - 1];
+function powerPanel(j, items){
+ const pw = j.power; if(!pw) return '';
+ const own = j.hubs.some(h => h.own), off = pw.busy || sending ? ' disabled' : '';
+ const b = (what, text, cls) => `<button type="button" class="rs ${cls}" data-key="panel-${what}" data-do="${what}"${off}>${text}</button>`;
+ if(!pw.on){
+  if(pw.auto) return `<div class="ask amber" role="status"><div><b>The Pi's USB power is off.</b><br>It comes back on by itself in about 30 seconds. There's nothing else to do.</div></div>`;
+  const m = Math.ceil((pw.left || 0) / 60);
+  return `<div class="ask amber" role="status"><div><b>The Pi's USB power is off. Now do the hub:</b><ol><li>Switch the hub's own power off.</li><li>Wait 30 seconds.</li><li>Switch it back on, then press Done.</li></ol>
+   <span class="sub">If you forget, USB comes back on by itself in ${m > 1 ? m + ' minutes' : 'about a minute'}.</span></div>${b('poweron', pw.busy || sending ? 'Working...' : 'Done, power USB back on', 'primary')}</div>`;
+ }
+ if(pw.busy || sending === 'power') return '<div class="ask" role="status"><div><b>Working...</b><br>This can take a minute.</div></div>';
+ if(powerAsk){
+  const names = [...new Set(items.filter(p => p.serial).map(p => p.pic))], more = own ? "You'll need to reach the hub's power switch." : 'The Pi does it all by itself.';
+  return `<div class="ask"><div><b>Cut the Pi's USB power?</b><br>${esc(names.length ? list(names) + (names.length > 1 ? ' stop' : ' stops') : 'Everything on USB stops')} for a minute or two. ${more}</div>${b('poweroff', 'Power off USB', 'danger')}${b('cancelpower', 'Cancel', '')}</div>`;
+ }
+ const r = pw.result;
+ if(!r || r.time <= seenResult || (r.action === 'off' && r.ok)) return '';
+ const back = r.back || [], missing = r.missing || [];
+ const text = missing.length ? [`${list(missing)} didn't come back.`, (back.length ? list(back) + (back.length > 1 ? ' are' : ' is') + ' fine. ' : '') + "Give it a minute. If it's still missing, check the stick and its cable."]
+  : r.ok && r.action !== 'off' ? [back.length ? (back.length > 1 ? 'All ' + back.length + ' radios are back.' : back[0] + ' is back.') : 'USB power is back on.', back.length ? list(back) + ' had their programs restarted.'.replace('their programs', back.length > 1 ? 'their programs' : 'its program') : '']
+  : ["That didn't work.", r.message];
+ return `<div class="ask ${r.ok && !missing.length ? 'green' : 'red'}" role="status"><div><b>${esc(text[0])}</b><br>${esc(text[1])}</div>${b('closepower', 'Close', '')}</div>`;
+}
 function renderPorts(){
  const j = P; document.getElementById('portsec').hidden = !j.show; if(!j.show) return;
- const color = p => p.on ? PORT_COLOR[p.kind] : '#ff8a80';
- const short = s => s.length > 10 ? s.slice(0, 9) + '…' : s;
- const at = PORT_AT[j.lan], px = p => at.pair[p.n < 3 ? 0 : 1] + 12, py = p => p.n % 2 ? 52 : 158;
- document.getElementById('portsh').textContent = 'USB ports · ' + j.model;
- const pic = `<div class="pic"><svg viewBox="0 0 640 300" role="img" aria-label="The USB and network side of a ${esc(j.model)}. ${esc(j.ports.map(p => 'Port ' + p.n + ', ' + p.where + ': ' + p.name + ', ' + (p.on ? 'on' : 'off')).join('. '))}">
-  <rect x="14" y="262" width="612" height="18" rx="5" fill="#2c8f4e"/><rect x="14" y="272" width="612" height="8" rx="4" fill="#8f9a3a"/>
-  ${at.pair.map(x => `<rect x="${x}" y="40" width="172" height="226" rx="8" fill="#b9bfc6"/>`).join('')}
-  <g transform="translate(${at.lan})"><rect x="408" y="72" width="204" height="194" rx="8" fill="#b9bfc6"/><path d="M432 100h156v128h-34v20h-88v-20h-34z" fill="#0c0f12"/>
-  <path d="M462 100v22M476 100v22M490 100v22M504 100v22M518 100v22M532 100v22M546 100v22M560 100v22" stroke="#c9a24a" stroke-width="4"/>
-  <rect x="432" y="232" width="28" height="16" fill="#39a85c"/><rect x="560" y="232" width="28" height="16" fill="#d9b430"/>
-  <text x="510" y="180" text-anchor="middle" font-size="20" font-weight="600" fill="#c3ccd5">Network</text></g>
-  ${j.ports.map(p => `<g transform="translate(${px(p)} ${py(p)})"><rect width="148" height="94" rx="5" fill="#0c0f12" stroke="${color(p)}" stroke-width="5"${p.on ? '' : ' stroke-dasharray="9 6"'}/>
-   <rect x="12" y="9" width="124" height="15" rx="2" fill="${p.blue ? '#2f9be8' : '#4a525b'}"/>
-   <text x="74" y="55" text-anchor="middle" font-size="23" font-weight="700" fill="#fff">${esc(short(p.pic))}</text>
-   <text x="74" y="80" text-anchor="middle" font-size="18" font-weight="600" fill="${color(p)}">${p.n} · ${p.on ? 'On' : 'Off'}</text></g>`).join('')}</svg></div>`;
- const rows = j.ports.map(p => {
-  const asking = portAsk && portAsk.n === p.n && p.on;
-  const btn = !j.can || p.locked || asking ? '' : `<button type="button" class="rs${p.on ? '' : ' primary'}" data-port="${p.n}" data-do="${p.on ? (p.warn ? 'ask' : 'off') : 'on'}" aria-label="Turn ${p.on ? 'off' : 'on'} port ${p.n}, ${esc(p.name)}"${j.busy ? ' disabled' : ''}>Turn ${p.on ? 'off' : 'on'}</button>`;
-  const msg = portMsg && portMsg.port === p.n ? portMsg.text : j.result && j.result.port === p.n ? j.result.message : '';
-  return `<div class="port"><span class="n" style="border-color:${color(p)}">${p.n}</span>
-   <div class="what"><div class="nm">${esc(p.name)}</div><div class="sub">${p.where}${p.serial ? ' · serial ' + esc(p.serial) : ''}</div>
-   <div class="sub" style="color:${color(p)}">${esc(p.text)}</div>${p.locked ? `<div class="sub">${esc(p.locked)}</div>` : ''}${msg ? `<div class="sub" role="status">${esc(msg)}</div>` : ''}</div>${btn}
-   ${asking ? `<div class="ask"><span>${esc(portAsk.warn)}</span><button type="button" class="rs danger" data-port="${p.n}" data-do="off"${j.busy ? ' disabled' : ''}>Turn off port</button><button type="button" class="rs" data-port="${p.n}" data-do="cancel">Cancel</button></div>` : ''}</div>`;
- }).join('');
- const html = pic + '<div class="rows">' + rows + '</div>';
+ const items = all(j), asked = portAsk && items.find(p => p.key === portAsk.key && p.on);
+ document.getElementById('portsh').textContent = 'USB ports · ' + j.model + (j.hubs.length ? ' and hub' + (j.hubs.length > 1 ? 's' : '') : '');
+ const notes = [];
+ if(j.hint) notes.push(j.hint);
+ items.forEach(p => { if(p.locked) notes.push(p.what + ': ' + p.locked); else if(p.pic === 'Unknown') notes.push(p.what + ': ' + p.name + '. ' + p.text + '.'); });
+ if(j.power && j.power.why) notes.push('Pi USB power: ' + j.power.why);
+ if(portMsg) notes.push(portMsg); else if(j.result) notes.push(j.result.message);
+ const html = portPic(j, items)
+  + (asked ? `<div class="ask"><div><b>Turn off data for ${esc(asked.what.replace(/^H/, 'h'))}?</b><br>${esc(portAsk.warn)}</div><button type="button" class="rs danger" data-key="${esc(asked.key)}-yes" data-do="yes"${j.busy ? ' disabled' : ''}>Turn off data</button><button type="button" class="rs" data-key="${esc(asked.key)}-no" data-do="no">Cancel</button></div>` : '')
+  + powerPanel(j, items) + notes.map(n => `<div class="note" role="status">${esc(n)}</div>`).join('')
+  + (j.power ? j.hubs.map(h => `<label class="own"><input type="checkbox" data-key="own${h.port}" data-hub="${esc(h.id)}"${h.own ? ' checked' : ''}${j.power.on ? '' : ' disabled'}><span>${j.hubs.length > 1 ? 'The hub on port ' + h.port : 'This hub'} has its own power supply
+     <div class="sub">The Pi can't tell for sure. With its own supply, the sticks only lose power when the Pi's USB and the hub's switch are both off.</div></span></label>`).join('') : '');
  if(html === portHtml) return;              // leave the buttons alone while nothing has changed
  portHtml = html;
- const box = document.getElementById('ports'), had = box.contains(document.activeElement) ? document.activeElement.dataset.port : null;
+ const box = document.getElementById('ports'), had = box.contains(document.activeElement) ? document.activeElement.dataset.key : null, was = box.querySelector('.wide'), left = was ? was.scrollLeft : 0;
  box.innerHTML = html;
- if(had){ const b = box.querySelector(`button[data-port="${had}"][data-do="cancel"]`) || box.querySelector(`button[data-port="${had}"]:not(:disabled)`); if(b) b.focus({preventScroll:true}); }
- document.getElementById('porthelp').textContent = j.can
-  ? 'The picture is as you look into the ports with the board flat. Turning a port off disconnects that device from the Pi. The stick may still get power, because a Pi 4 can only cut power to all four ports together. Ports you turn off stay off after a reboot, and the watchdog leaves them alone.'
-  : !j.switch ? 'The picture is as you look into the ports with the board flat. SkyHarbor can only turn single ports off on a Raspberry Pi 4 Model B.'
-  : 'The Turn off buttons need the one-time setup (sudo python3 /opt/sdr-status/sdr_status.py --setup) and a current Raspberry Pi OS.';
+ box.querySelector('.wide').scrollLeft = left;
+ if(had){ const q = k => [...box.querySelectorAll('[data-key]:not(:disabled)')].find(b => b.dataset.key === k), b = q(had + '-no') || q(had === 'power' ? 'panel-cancelpower' : had) || q(had.replace(/-(yes|no)$/, '')); if(b) b.focus({preventScroll:true}); }
+ document.getElementById('porthelp').textContent = (j.can
+  ? "The ports are as you look into them with the board flat. Data Off disconnects a stick from the Pi, but it usually stays powered. It stays off after a reboot, and the watchdog leaves it alone. Pi USB power cuts the power to all four of the Pi's ports at once."
+  : !j.switch ? 'The ports are as you look into them with the board flat. SkyHarbor can only turn ports off on a Raspberry Pi 4 Model B.'
+  : 'The Data buttons need the one-time setup (sudo python3 /opt/sdr-status/sdr_status.py --setup) and a current Raspberry Pi OS.')
+  + (j.hubs.length ? ' If the sockets run the other way on your hub, press Flip.' : '');
 }
 async function tickPorts(){ try{ P = await (await fetch('/ports.json', {cache:'no-store'})).json(); renderPorts(); }catch(e){} }
-document.addEventListener('click', async e => {
- const b = e.target.closest('#ports button[data-port]'); if(!b) return;
- const n = +b.dataset.port, what = b.dataset.do;
- const shown = P.ports.find(p => p.n === n);
- if(what === 'ask' || what === 'cancel'){ portAsk = what === 'ask' ? {n, id:shown.id, warn:shown.warn} : null; renderPorts(); return; }
- const id = portAsk && portAsk.n === n ? portAsk.id : shown.id;      // what was there when it asked, not what's there now
- portAsk = null; portMsg = {port:n, text:'Turning port ' + n + ' ' + what + '...'}; P.busy = true; renderPorts();
- try{
-  const r = await fetch('/ports', {method:'POST', headers:{'Content-Type':'application/json','X-SkyHarbor':'restart'}, body:JSON.stringify({port:n, on:what === 'on', id})});
-  const j = await r.json();
-  portMsg = {port:n, text:j.message};
-  for(let i = 0; r.ok && i < 30; i++){ await new Promise(ok => setTimeout(ok, 1000)); await tickPorts(); if(!P.busy) break; }
-  if(r.ok) portMsg = P.busy ? {port:n, text:'No answer from the Pi yet'} : null;
- }catch(err){ portMsg = {port:n, text:'Could not reach the Pi'}; }
- await tickPorts(); tick(); tickWd();
- setTimeout(() => { if(portMsg && portMsg.port === n){ portMsg = null; renderPorts(); } }, 20000);
+async function portPost(body){
+ try{ const r = await fetch('/ports', {method:'POST', headers:{'Content-Type':'application/json','X-SkyHarbor':'restart'}, body:JSON.stringify(body)});
+  return [r.ok, (await r.json()).message]; }catch(e){ return [false, 'Could not reach the Pi']; }
+}
+let msgTimer = 0;
+function say(text){ portMsg = text; clearTimeout(msgTimer); if(text) msgTimer = setTimeout(() => { portMsg = null; renderPorts(); }, 20000); }
+async function follow(body, busy, tries){       // ask the Pi, then keep looking until it's done
+ sending = body.power ? 'power' : 'port'; renderPorts();
+ const [ok, msg] = await portPost(body);
+ say(ok && body.power ? null : msg);
+ for(let i = 0; ok && i < tries; i++){ await new Promise(done => setTimeout(done, 1000)); await tickPorts(); if(!busy()) break; }
+ sending = false;
+ if(ok) say(busy() ? 'No answer from the Pi yet' : null);
+ await tickPorts(); renderPorts(); tick(); tickWd();
+}
+function toggle(p, id){
+ const how = {on:!p.on, id};
+ follow(p.key[0] === 'p' ? {port:p.n, ...how} : {socket:p.usb_port, ...how}, () => P.busy, 45);
+}
+document.addEventListener('click', e => {
+ const b = e.target.closest('#ports button[data-do]'); if(!b || sending) return;
+ const what = b.dataset.do, item = k => all(P).find(p => p.key === k);
+ if(what === 'toggle'){
+  const p = item(b.dataset.key); if(!p) return;
+  powerAsk = false;
+  if(p.on && p.warn){ portAsk = {key:p.key, id:p.id, warn:p.warn}; renderPorts(); } else { portAsk = null; toggle(p, p.id); }
+ } else if(what === 'yes'){
+  const a = portAsk, p = a && item(a.key); portAsk = null;
+  if(p && p.on) toggle(p, a.id); else renderPorts();     // a.id: what was there when it asked, not what's there now
+ } else if(what === 'no'){ portAsk = null; renderPorts(); }
+ else if(what === 'flip') portPost({hub:b.dataset.hub, key:'flip', value:b.dataset.value === 'true'}).then(([ok, msg]) => { if(!ok) say(msg); tickPorts(); });
+ else if(what === 'askpower'){ powerAsk = true; portAsk = null; if(P.power.result) seenResult = P.power.result.time; renderPorts(); }
+ else if(what === 'cancelpower'){ powerAsk = false; renderPorts(); }
+ else if(what === 'closepower'){ seenResult = P.power.result.time; renderPorts(); }
+ else if(what === 'poweroff'){ powerAsk = false; follow({power:P.hubs.some(h => h.own) ? 'off' : 'cycle'}, () => P.power.busy, 150); }
+ else if(what === 'poweron') follow({power:'on'}, () => P.power.busy, 150);
 });
-const WD_DOT = {'DROPPED':' down', 'GAVE UP':' down', 'NOT RESET':' down', 'SAME SERIAL':' amber', 'POWER CYCLE':' amber', 'RESTART':' amber', 'PORT OFF':' amber', 'PORT ON':'', 'BACK':''};
+document.addEventListener('change', e => {
+ const b = e.target.closest('#ports input[data-hub]'); if(!b) return;
+ portPost({hub:b.dataset.hub, key:'own', value:b.checked}).then(([ok, msg]) => { if(!ok) say(msg); portHtml = ''; tickPorts(); });
+});
+const WD_DOT = {'DROPPED':' down', 'GAVE UP':' down', 'NOT RESET':' down', 'SAME SERIAL':' amber', 'POWER CYCLE':' amber', 'RESTART':' amber', 'PORT OFF':' amber', 'PORT ON':'', 'BACK':'', 'STOPPED':' down', 'QUIET':' amber', 'USB POWER OFF':' amber', 'USB POWER ON':''};
 function renderWd(w){
  const el = document.getElementById('wd');
  if(!w.installed){ el.innerHTML = `<div class="item"><span class="dot amber"></span><div class="grow">Not set up yet
    <div class="sub">In a terminal run <code>sudo python3 /opt/sdr-status/sdr_status.py --setup</code></div></div></div>`; return; }
- const fresh = w.last_ago < 180, on = w.enabled && fresh;
+ const fresh = w.last_ago < 180, on = w.enabled && fresh && !w.paused;
  const bits = [w.enabled ? 'Checks the radios every minute' : 'Turned off in /etc/skyharbor-watchdog.conf',
   'last check ' + ago(w.last_ago), w.alerts ? 'phone alerts on' : 'phone alerts off (set NTFY_TOPIC)'];
  if(w.enabled && !w.uhubctl) bits.push(w.shared_ethernet
   ? 'uhubctl not installed yet, so it leaves the USB sockets alone (resetting them could cut the wired network)'
   : 'uhubctl not installed yet, so it can only reset USB, not switch its power');
  const offs = w.off || [];
- if(offs.length) bits.push('leaving ' + offs.join(' and ') + ' alone: USB port turned off');
+ if(offs.length) bits.push('leaving ' + offs.join(' and ') + ' alone: USB data turned off');
  if(w.gave_up) bits.push('stopped power-cycling after ' + w.cycles + ' tries: a radio needs a hands-on check');
  let h = `<div class="item"><span class="dot${on ? (w.missing.length ? ' down' : '') : ' amber'}"></span>
-   <div class="grow">${on ? (w.missing.length ? 'A radio is missing' : offs.length ? 'All other radios present' : 'All radios present') : (w.enabled ? 'Not running' : 'Off')}
+   <div class="grow">${on ? (w.missing.length ? 'A radio is missing' : offs.length ? 'All other radios present' : 'All radios present') : (w.paused && fresh ? 'Paused while USB power is off' : w.enabled ? 'Not running' : 'Off')}
    <div class="sub">${esc(bits.join(' · '))}</div></div></div>`;
  h += w.events.length ? w.events.map(e => `<div class="item"><span class="dot${WD_DOT[e.event] ?? ''}"></span>
    <div class="grow">${esc(e.event)}: ${esc(e.text)}<div class="sub">${esc(e.time)} · ${esc(e.health)}</div></div></div>`).join('')
@@ -4424,7 +5180,13 @@ class Handler(BaseHTTPRequestHandler):
             if route == "/restart":
                 code, msg = request_restart(req.get("service"))
             elif route == "/ports":
-                if isinstance(req.get("port"), int) and isinstance(req.get("on"), bool):
+                if isinstance(req.get("power"), str):
+                    code, msg = request_power(req["power"])
+                elif isinstance(req.get("hub"), str):
+                    code, msg = save_hub(req["hub"], req.get("key"), req.get("value"))
+                elif isinstance(req.get("socket"), str) and isinstance(req.get("on"), bool):
+                    code, msg = request_socket(req["socket"], req["on"], str(req.get("id") or ""))
+                elif isinstance(req.get("port"), int) and isinstance(req.get("on"), bool):
                     code, msg = request_port(req["port"], req["on"], str(req.get("id") or ""))
                 else:
                     code, msg = 400, "Unknown request"
@@ -4532,6 +5294,12 @@ if __name__ == "__main__":
         need_root("--apply-ports")
         held = radio_lock(wait=True)
         apply_ports_off()
+        sys.exit(0)
+    if "--usb-power-on" in sys.argv:            # the timer that power_off() sets
+        need_root("--usb-power-on")
+        held = radio_lock(wait=True)
+        if load_power():
+            write_radio_result(power_on("by itself, after %d minutes" % (POWER_LIMIT // 60)), POWER_RESULT)
         sys.exit(0)
     if "--watchdog" in sys.argv:
         watchdog()

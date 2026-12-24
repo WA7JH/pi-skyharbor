@@ -145,6 +145,146 @@ class Pages(unittest.TestCase):
             self.page.wait_for_selector("text=Can't tell which is in use")
             self.assertTrue(self.page.is_disabled("[data-port='1-1.2'][data-job='978']"))
 
+    def usb(self, port=2, lan="right", switch=True):
+        """What /ports.json says for a Pi with a 7-port hub on one port. The fake Pi does what the page asks."""
+        def sock(n, pic="Empty", kind="empty", text="No device detected", serial="", **more):
+            return dict({"n": n, "name": pic, "pic": pic, "kind": kind, "text": text, "serial": serial, "id": "abcd1234" if serial else "",
+                         "on": True, "warn": pic + " will stop." if serial else "", "locked": ""}, **more)
+        ports = [sock(n, where="", blue=n < 3) for n in (1, 2, 3, 4)]
+        ports[port - 1].update(name="USB hub", pic="Hub", kind="other", text="ADS-B, UAT, AIS", id="aaaaaaaa", warn="Everything on this hub will disconnect.")
+        used = {1: ("ADS-B", "ok", "Receiving", "00001090"), 3: ("UAT", "bad", "No signal", "00000978"), 5: ("AIS", "ok", "Receiving", "00000162")}
+        at = ["1.1", "1.2", "1.3", "1.4", "2", "3", "4"]
+        sockets = [sock(n, *used.get(n, ()), usb_port="1-1.%d.%s" % (port, at[n - 1]), used=n in used, can=switch) for n in range(1, 8)]
+        return {"show": True, "ports": ports, "model": "Raspberry Pi 4 Model B", "lan": lan, "switch": switch, "can": switch, "busy": False,
+                "result": None, "hint": "", "hubs": [{"port": port, "id": "045b:0209", "flip": False, "own": True, "gone": False, "sockets": sockets}],
+                "power": {"on": True, "auto": False, "left": None, "can": True, "why": "", "busy": False, "result": None} if switch else None}
+
+    def open_usb(self, data, width=1280):
+        self.data, self.asked = data, []
+
+        def socket(name, on, shown):
+            self.asked.append((name, on, shown))
+            next(x for x in self.data["hubs"][0]["sockets"] if x["usb_port"] == name)["on"] = on
+            return 200, "ok"
+
+        def power(action):
+            self.asked.append(action)
+            self.data["power"].update(on=action == "on", left=600, result={"action": action, "ok": True, "time": len(self.asked), "message": "",
+                                                                           "back": ["ADS-B", "UAT", "AIS"], "missing": []})
+            for x in self.data["hubs"][0]["sockets"]:
+                x["text"] = "No power" if action != "on" else {"ok": "Receiving", "bad": "No signal"}.get(x["kind"], "")
+            return 200, "ok"
+
+        def hub(hub, key, value):
+            self.asked.append((hub, key, value))
+            self.data["hubs"][0][key] = value
+            return 200, "Saved"
+        for name, new in (("ports_data", lambda: self.data), ("request_socket", socket), ("request_power", power), ("save_hub", hub)):
+            p = mock.patch.object(s, name, new)
+            p.start()
+            self.addCleanup(p.stop)
+        self.page.set_viewport_size({"width": width, "height": 900})
+        self.open("/status")
+        self.page.wait_for_selector("#ports .sock")
+
+    def shot(self, name):
+        if os.environ.get("SHOTS"):
+            self.page.locator("#portsec").screenshot(path=os.path.join(os.environ["SHOTS"], name + ".png"))
+
+    def click(self, what):
+        self.page.click("#ports [data-do=%s]:not(:disabled)" % what)
+
+    def test_hub_sockets_on_the_status_page(self):
+        self.open_usb(self.usb())
+        page = self.page
+        page.wait_for_selector("text=USB hub on port 2")
+        self.shot("hub")
+        self.assertEqual(page.locator("#ports .sock").count(), 11)
+        sizes = page.evaluate("[...new Set([...document.querySelectorAll('#ports .sock')].map(x => x.offsetWidth + 'x' + x.offsetHeight))]")
+        self.assertEqual(sizes, ["100x116"])
+        self.assertEqual(page.evaluate("[...document.querySelectorAll('#ports .sock *')].filter(x => x.scrollWidth > x.clientWidth + 1 && x.clientWidth).map(x => x.textContent)"), [])
+        key = "#ports [data-key='s1-1.2.1.1']"
+        self.assertEqual(page.inner_text(key), "Data On")
+        green = page.evaluate("s => getComputedStyle(document.querySelector(s)).backgroundColor", key)
+        page.click(key)
+        page.wait_for_selector("text=Turn off data for hub on port 2, socket 1?")
+        self.assertEqual(self.asked, [])                       # it asks first
+        self.shot("ask")
+        self.click("yes")
+        page.wait_for_function("s => document.querySelector(s)?.textContent === 'Data Off'", arg=key)
+        self.assertEqual(self.asked, [("1-1.2.1.1", False, "abcd1234")])
+        self.assertNotEqual(page.evaluate("s => getComputedStyle(document.querySelector(s)).backgroundColor", key), green)
+        self.shot("dataoff")
+        page.wait_for_selector(key + ":not(:disabled)")
+        page.click(key)                                        # on again, without asking
+        page.wait_for_function("s => document.querySelector(s)?.textContent === 'Data On'", arg=key)
+
+    def test_usb_power_with_the_hubs_own_supply(self):
+        self.open_usb(self.usb())
+        self.click("askpower")
+        self.page.wait_for_selector("text=You'll need to reach the hub's power switch.")
+        self.assertIn("ADS-B, UAT and AIS stop", self.page.inner_text("#ports"))
+        self.shot("askpower")
+        self.click("poweroff")
+        self.page.wait_for_selector("text=Switch the hub's own power off.")
+        self.page.wait_for_selector("#ports [data-key='panel-poweron']:not(:disabled)")
+        self.assertIn("in 10 minutes", self.page.inner_text("#ports"))
+        self.assertEqual(self.page.locator("#ports .data:not(:disabled)").count(), 0)
+        self.shot("poweroff")
+        self.page.click("#ports [data-key='panel-poweron']")
+        self.page.wait_for_selector("text=All 3 radios are back.")
+        self.assertEqual(self.asked, ["off", "on"])
+        self.shot("back")
+        self.click("closepower")
+        self.page.wait_for_selector("text=All 3 radios are back.", state="detached")
+
+    def test_usb_power_without_it(self):
+        self.open_usb(self.usb())
+        self.page.uncheck("#ports input[data-hub]")
+        self.page.wait_for_timeout(500)
+        self.click("askpower")
+        self.page.wait_for_selector("text=The Pi does it all by itself.")
+        self.click("poweroff")
+        self.page.wait_for_timeout(500)
+        self.assertEqual(self.asked, [("045b:0209", "own", False), "cycle"])
+
+    def test_flip_and_missing_radio(self):
+        data = self.usb()
+        data["power"]["result"] = {"action": "on", "ok": False, "time": 5, "message": "", "back": ["ADS-B", "AIS"], "missing": ["UAT"]}
+        self.open_usb(data)
+        self.assertIn("UAT didn't come back.", self.page.inner_text("#ports"))
+        self.click("flip")
+        self.page.wait_for_function("document.querySelector('#ports .hubcase .num').textContent === '7'")
+        self.assertEqual(self.asked, [("045b:0209", "flip", True)])
+
+    def test_the_cable_goes_to_every_port(self):
+        self.open_usb(self.usb())
+        for lan in ("right", "left"):
+            for port in (1, 2, 3, 4):
+                with self.subTest(lan=lan, port=port):
+                    self.data = self.usb(port, lan, lan == "right")
+                    self.page.wait_for_selector("text=USB hub on port %d" % port, timeout=15000)
+                    self.page.wait_for_function("l => !!document.querySelector('#ports .power') === l", arg=lan == "right", timeout=15000)
+                    ends = self.page.evaluate("""() => { const p = document.querySelector('#ports svg path'), a = p.getPointAtLength(0), b = p.getPointAtLength(1e5),
+                      o = p.ownerSVGElement.getBoundingClientRect(), h = [...document.querySelectorAll('#ports .pair .sock')].find(x => x.querySelector('.nm').textContent === 'Hub').getBoundingClientRect(),
+                      c = document.querySelector('#ports .hubcase').getBoundingClientRect();
+                      return [Math.abs(o.x + a.x - h.x - h.width / 2) < 3, Math.min(Math.abs(o.y + a.y - h.y), Math.abs(o.y + a.y - h.bottom)) < 12, Math.abs(o.x + b.x - c.x) < 4, o.y + b.y > c.y && o.y + b.y < c.bottom]; }""")
+                    self.assertEqual(ends, [True] * 4)
+                    self.shot("cable-%s-%d" % (lan, port))
+
+    def test_usb_ports_on_a_phone_and_without_a_hub(self):
+        data = self.usb()
+        self.open_usb(data, 390)
+        self.assertLessEqual(self.page.evaluate("document.documentElement.scrollWidth"), 390)
+        self.shot("phone")
+        self.page.set_viewport_size({"width": 1280, "height": 900})
+        data["hubs"] = []
+        data["ports"][1].update(name="Nothing found", pic="Empty", kind="empty", text="No device detected")
+        data["hint"] = "No radios found."
+        self.page.wait_for_function("document.querySelectorAll('#ports .sock').length === 4", timeout=15000)
+        self.assertIn("No radios found.", self.page.inner_text("#ports"))
+        self.shot("nohub")
+
 
 if __name__ == "__main__":
     unittest.main()
