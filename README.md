@@ -58,7 +58,7 @@ ssh yourusername@raspberrypi.local
 ### 3. Run the installer
 
 ```
-curl -sSL -o install.sh https://raw.githubusercontent.com/WA7JH/pi-skyharbor-feeder/main/install.sh
+curl -sSL -o install.sh https://raw.githubusercontent.com/WA7JH/pi-skyharbor/main/install.sh
 sudo bash install.sh
 ```
 
@@ -218,7 +218,7 @@ Running the installer again is safe. It offers your previous answers as defaults
 
 ## Report a problem or ask for a feature
 
-[Fill in a form on GitHub](https://github.com/WA7JH/pi-skyharbor-feeder/issues/new/choose). You need a free GitHub account. **Reports are public,** so leave out your location, sharing keys, feeder IDs, ntfy topic and IP addresses.
+[Fill in a form on GitHub](https://github.com/WA7JH/pi-skyharbor/issues/new/choose). You need a free GitHub account. **Reports are public,** so leave out your location, sharing keys, feeder IDs, ntfy topic and IP addresses. For a security problem, [report it privately](https://github.com/WA7JH/pi-skyharbor/security/advisories/new) instead.
 
 ## Good to know
 

@@ -6,7 +6,7 @@ body:
     attributes:
       value: |
         **This report is public.** Leave out your location, sharing keys, feeder IDs, ntfy topic and IP addresses.
-        For a security problem, don't give the details here. Just say you've found one, and we'll arrange a private way to send them.
+        For a security problem, don't use this form. [Report it privately](https://github.com/WA7JH/pi-skyharbor/security/advisories/new) instead.
   - type: textarea
     id: what
     attributes:

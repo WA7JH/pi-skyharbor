@@ -2,6 +2,12 @@
 
 All notable changes to Pi SkyHarbor Feeder (formerly pi-sdr-feeder). Newest first.
 
+## 2.9.5 — 2026-12-24
+
+- **The GitHub repository is now `WA7JH/pi-skyharbor`** (it was `pi-skyharbor-feeder`). The installer, updates and links use the new name. The old one still forwards, so a Pi on an earlier version can update as usual. The project is still called Pi SkyHarbor Feeder.
+- **Security problems can be reported privately** on GitHub, with a link on the page where you choose a form.
+- Nothing else changed.
+
 ## 2.9.4 — 2026-12-24
 
 - **Running the installer again no longer drops UAT and APRS.** It used to rebuild the list of radios with only 1090 and AIS, so the others lost their status cards and the watchdog stopped looking after them. If that happened to you, run the installer again with that dongle plugged in and it's put back.

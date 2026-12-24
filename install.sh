@@ -9,7 +9,7 @@
 #  is which and whether each one is receiving.
 #
 #  Usage (on a fresh Raspberry Pi OS Lite 64-bit, Bookworm):
-#     curl -sSL -o install.sh https://raw.githubusercontent.com/WA7JH/pi-skyharbor-feeder/main/install.sh
+#     curl -sSL -o install.sh https://raw.githubusercontent.com/WA7JH/pi-skyharbor/main/install.sh
 #     sudo bash install.sh
 #
 #  Safe to run again: it re-applies settings and skips work that is done.
@@ -17,7 +17,7 @@
 # =============================================================================
 set -u
 
-SKYHARBOR_VERSION=2.9.4
+SKYHARBOR_VERSION=2.9.5
 
 LOG=/var/log/pi-sdr-feeder.log
 STATE=/etc/pi-sdr-feeder.conf
@@ -185,7 +185,7 @@ SDR_STATUS=/opt/sdr-status/sdr_status.py
 say "Step 3 of 7: labelling your SDR dongles"
 mkdir -p /opt/sdr-status
 curl -fsSL -o "$SDR_STATUS" \
-  https://raw.githubusercontent.com/WA7JH/pi-skyharbor-feeder/main/sdr_status.py \
+  https://raw.githubusercontent.com/WA7JH/pi-skyharbor/main/sdr_status.py \
   || die "Could not download the status page."
 # Linux's TV-tuner driver grabs RTL-SDRs that are plugged in; keep it away from them.
 printf 'blacklist %s\n' dvb_usb_rtl28xxu rtl2832 rtl2830 rtl2832_sdr > /etc/modprobe.d/skyharbor-rtl-blacklist.conf
@@ -380,7 +380,7 @@ ok "SkyHarbor map and status page on port 8095."
 if [ -d /var/www/html ]; then
   if [ ! -e /var/www/html/index.html ] || grep -q SkyHarbor /var/www/html/index.html; then
     curl -fsSL -o /var/www/html/index.html \
-      https://raw.githubusercontent.com/WA7JH/pi-skyharbor-feeder/main/www/index.html \
+      https://raw.githubusercontent.com/WA7JH/pi-skyharbor/main/www/index.html \
       && ok "SkyHarbor map at http://<this Pi>/"
   else
     warn "/var/www/html/index.html already exists, so it was left alone. SkyHarbor is on port 8095."

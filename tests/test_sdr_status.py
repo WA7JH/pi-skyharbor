@@ -984,6 +984,12 @@ class Update(unittest.TestCase):
 
 
 class Version(unittest.TestCase):
+    def test_everything_uses_the_repositorys_current_name(self):
+        root = os.path.dirname(os.path.abspath(s.__file__))
+        for name in ("install.sh", "sdr_status.py", "README.md"):
+            with self.subTest(name), open(os.path.join(root, name)) as f:
+                self.assertEqual(set(re.findall(r"WA7JH/(pi-[\w-]+)", f.read())), {"pi-skyharbor"})
+
     def test_versions_match(self):
         root = os.path.dirname(os.path.abspath(s.__file__))
         with open(os.path.join(root, "install.sh")) as f:

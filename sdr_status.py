@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """SkyHarbor status page - shows which RTL-SDR dongles are plugged in and receiving.
 
-Part of Pi SkyHarbor Feeder: https://github.com/WA7JH/pi-skyharbor-feeder
+Part of Pi SkyHarbor Feeder: https://github.com/WA7JH/pi-skyharbor
 
 http://<pi-address>:8095/ is the SkyHarbor map (aircraft and ships together), and
 http://<pi-address>:8095/status shows each radio, every local page and your networks,
@@ -36,7 +36,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = 8095
-VERSION = "2.9.4"
+VERSION = "2.9.5"
 
 # One entry per dongle, matched by the serial number written to its EEPROM.
 # The installer writes /opt/sdr-status/dongles.json; these are the defaults.
@@ -286,7 +286,7 @@ WantedBy=multi-user.target
 DRONE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "remoteid.py")
 DRONE_FW = os.path.join(os.path.dirname(os.path.abspath(__file__)), "remoteid-esp32s3.bin")
 DRONE_FILE_SHA = "7004bfbab782b4ba54df9618df7cb924fa9fc27c397b0b28e9cc2d6199accf2f"
-DRONE_FW_URL = "https://github.com/WA7JH/pi-skyharbor-feeder/releases/download/remoteid-fw-1.0.0-2/remoteid-esp32s3.bin"
+DRONE_FW_URL = "https://github.com/WA7JH/pi-skyharbor/releases/download/remoteid-fw-1.0.0-2/remoteid-esp32s3.bin"
 DRONE_FW_SHA = "eb76369c4208ace7691bcf18a48a9b906dd82802276d945ad7ff94129de98d08"
 DRONE_GROUP_CONF = "/etc/systemd/system/sdr-status.service.d/drones.conf"
 DRONE_PAUSE = "/run/skyharbor/drone-setup"       # exists while the receiver is being set up
@@ -944,7 +944,7 @@ CACHE_DIR = os.environ.get("CACHE_DIRECTORY", "/var/cache/sdr-status").split(":"
 CACHE_MAX_MB = 500            # oldest tiles are removed beyond this
 TILE_REFRESH_DAYS = 30        # re-download a tile this old when the internet is up
 TILE_URL = "https://tile.openstreetmap.org/%d/%d/%d.png"
-USER_AGENT = "SkyHarbor/%s (+https://github.com/WA7JH/pi-skyharbor-feeder)" % VERSION
+USER_AGENT = "SkyHarbor/%s (+https://github.com/WA7JH/pi-skyharbor)" % VERSION
 LIBS = {  # local name -> (source, content type)
     "leaflet.js": ("https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js",
                    "application/javascript"),
@@ -2357,8 +2357,8 @@ def setup():
 # Installing is done by the root helper above: it downloads the new file, checks it,
 # keeps the old one as sdr_status.py.bak, restarts the page and puts the old file back
 # if the new one doesn't come up. Only SkyHarbor's own page is updated, never the feeders.
-RAW_BASE = "https://raw.githubusercontent.com/WA7JH/pi-skyharbor-feeder/"
-LATEST_COMMIT = "https://api.github.com/repos/WA7JH/pi-skyharbor-feeder/commits/main"
+RAW_BASE = "https://raw.githubusercontent.com/WA7JH/pi-skyharbor/"
+LATEST_COMMIT = "https://api.github.com/repos/WA7JH/pi-skyharbor/commits/main"
 UPDATE_REQUEST = "skyharbor-update"
 INSTALLED_FILE = "/opt/sdr-status/sdr_status.py"
 CHECK_EVERY = 12 * 3600
