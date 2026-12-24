@@ -17,7 +17,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
+      # The page tests use the Chrome that GitHub's machines come with.
+      - run: pip install playwright==1.63.0
       - run: python -m unittest discover tests
+        env:
+          SKYHARBOR_NEED_BROWSER: '1'
   installer:
     runs-on: ubuntu-latest
     steps:

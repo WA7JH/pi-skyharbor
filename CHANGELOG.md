@@ -2,6 +2,20 @@
 
 All notable changes to Pi SkyHarbor Feeder (formerly pi-sdr-feeder). Newest first.
 
+## 2.10.1 — 2026-12-24
+
+Fixes from a review of 2.10.0.
+
+- **The Status page now shows when the Pi stops answering.** After 10 seconds its cards turn gray and say how things **were**, and so do the radio buttons in the top bar on every page. Before, they stayed green.
+- **UAT with no aircraft list no longer says RECEIVING.** If `skyaware978`, which writes the list, has stopped, the card says **decoder not updating** after 30 seconds.
+- **UAT's Restart button also restarts `skyaware978`.** If that program had frozen, restarting only the decoder didn't help.
+- **Setting the Pi's clock back no longer freezes the ships,** or makes a silent radio look like it's receiving.
+- **Ship ages keep counting** if AIS-catcher stops.
+- **For ships, the map's data age is now the time since the last message heard.** It used to be when AIS-catcher last answered, which looked fresh even if the radio heard nothing. Quiet spells are normal for ships, so a long one isn't marked as a fault.
+- **The emergency banner says how long ago it was heard** if the map loses contact with the Pi.
+- In `map.json`, the AIS entry in `sources` has a new `heard` field. Nothing was renamed or removed.
+- Tested with simulated radios and decoders, with the pages in Chrome. AIS-catcher 0.70 itself was run without a radio.
+
 ## 2.10.0 — 2026-12-24
 
 - **Old aircraft no longer show as current.** If a decoder stopped, the map kept showing the last aircraft it heard, for hours. Now, when a decoder's list is more than 30 seconds old, its aircraft come off the map and it says **decoder not updating**. The Status page says so too, and leaves out the old counts. 1090 and UAT are checked separately, and old aircraft no longer count toward the range records.
