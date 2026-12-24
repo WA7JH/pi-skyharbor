@@ -2,6 +2,12 @@
 
 All notable changes to Pi SkyHarbor Feeder (formerly pi-sdr-feeder). Newest first.
 
+## 2.12.1 — 2026-12-24
+
+- **The Status page says whether a hub is connected as USB 2 or USB 3,** and only draws blue sockets for USB 3. A USB 3 hub on one of the Pi's black ports runs as USB 2, so it says that.
+- In `ports.json`, each entry in `hubs` has a new `usb` field, 2 or 3. Nothing was renamed or removed.
+- Tested with a simulated hub and with the page in Chrome, not on a real Pi.
+
 ## 2.12.0 — 2026-12-24
 
 **A USB hub on the Status page**

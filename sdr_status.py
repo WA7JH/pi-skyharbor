@@ -38,7 +38,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = 8095
-VERSION = "2.12.0"
+VERSION = "2.12.1"
 
 # One entry per dongle, matched by the serial number written to its EEPROM.
 # The installer writes /opt/sdr-status/dongles.json; these are the defaults.
@@ -2067,6 +2067,12 @@ def usb_hubs():
     return out
 
 
+def hub_usb(n):
+    """How the hub on a Pi port is connected: 3 if it has a USB 3 side there, else 2. A USB 3 hub
+    on a black port, or on a USB 2 cable, runs as USB 2."""
+    return 3 if any(_hub_ports(x) for x in port_layout()["usb"][n][1:]) else 2
+
+
 def _usb3_twin(name):
     """Where a USB 3 device on this hub socket would be (1-1.2.3 is 2-2.3), or "" if the hub has no matching USB 3 side."""
     n = port_of(name)
@@ -2219,7 +2225,7 @@ def hubs_data(radios, cards, switch, ports_off=(), power=None):
             says = bool(int(read(os.path.join(USB_DEVICES, h["name"], "bmAttributes")), 16) & 0x40)
         except ValueError:
             says = False
-        out.append({"port": n, "id": h["id"], "sockets": sockets, "flip": mine.get("flip") is True, "gone": False,
+        out.append({"port": n, "id": h["id"], "usb": hub_usb(n), "sockets": sockets, "flip": mine.get("flip") is True, "gone": False,
                     "own": mine["own"] if isinstance(mine.get("own"), bool) else says})
         _seen["hubs"][n] = out[-1]
     for n, h in list(_seen["hubs"].items()):
@@ -4312,7 +4318,7 @@ const PORT_AT = {right:{near:122, far:0, net:244}, left:{near:122, far:244, net:
 const PORT_COLOR = {ok:'#4cce78', bad:'#f0b040', empty:'#a3afbb', other:'#7cc4ff'};
 const PER_ROW = 7;
 const all = j => j.ports.map(p => ({...p, key:'p' + p.n, what:'Pi port ' + p.n, can:j.can && !p.locked}))
- .concat(...j.hubs.map(h => h.sockets.map(x => ({...x, key:'s' + x.usb_port, what:`Hub on port ${h.port}, socket ${x.n}`, blue:true, hub:h, can:x.can && !x.locked}))));
+ .concat(...j.hubs.map(h => h.sockets.map(x => ({...x, key:'s' + x.usb_port, what:`Hub on port ${h.port}, socket ${x.n}`, blue:h.usb === 3, hub:h, can:x.can && !x.locked}))));
 function how(p, j){                       // a few words that fit in the socket
  if(j.power && !j.power.on) return 'No power';
  if(p.pic === 'Empty') return 'No device';
@@ -4338,7 +4344,7 @@ function portPic(j, items){
   const dead = !on || h.gone, list = items.filter(p => p.hub === h);
   if(h.flip) list.reverse();
   wires += `<path d="M${x} ${low ? TOP + 246 : TOP + 6}V${low ? 278 + TOP + i * 9 : 5 + i * 4}H${lane}V${mid}H406" fill="none" stroke="${dead ? '#ff8a80' : '#7cc4ff'}" stroke-width="6" stroke-linejoin="round"/>`;
-  right += `<div class="hubhead" style="left:404px;top:${y + TOP}px;width:756px;height:106px"><div style="flex:1"><h3>USB hub on port ${h.port}</h3>
+  right += `<div class="hubhead" style="left:404px;top:${y + TOP}px;width:756px;height:106px"><div style="flex:1"><h3>USB ${h.usb} hub on port ${h.port}</h3>
     <div class="sub">${h.sockets.length} sockets · ${h.sockets.filter(x => x.used).length} in use${h.own ? ' · has its own power' : ''}</div></div>
     <button type="button" class="rs" data-key="flip${h.port}" data-hub="${esc(h.id)}" data-do="flip" data-value="${!h.flip}">Flip</button></div>
    <div class="hubcase" style="left:404px;top:${y + 118 + TOP}px;width:756px">${list.map(p => sock(p, j)).join('')}</div>`;
