@@ -996,7 +996,7 @@ class StaleData(unittest.TestCase):
                          "quiet_after": 30, "aircraft_json": self.files["1090"]},
                         {"serial": "2", "name": "UAT", "band": "978 MHz", "service": "dump978-fa", "feed_port": 2,
                          "quiet_after": 120, "aircraft_json": self.files["UAT"]}]
-        for name, new in (("DONGLES", self.dongles), ("off_serials", lambda: set())):
+        for name, new in (("DONGLES", self.dongles), ("off_serials", lambda: set()), ("_no_list", {})):
             p = mock.patch.object(s, name, new)
             p.start()
             self.addCleanup(p.stop)
@@ -1055,7 +1055,9 @@ class StaleData(unittest.TestCase):
         self.write("1090", 3600)
         got = {x["src"]: x for x in s.map_sources()}
         self.assertAlmostEqual(got["1090"]["age"], 3600, delta=2)
-        self.assertEqual(got["UAT"], {"src": "UAT", "ok": False, "age": None})      # no file at all
+        self.assertEqual(got["UAT"], {"src": "UAT", "ok": True, "age": None})       # no file yet
+        s._no_list[self.files["UAT"]] -= s.AIRCRAFT_STALE + 1
+        self.assertEqual([x["ok"] for x in s.map_sources()], [False, False])        # and still none
         with mock.patch.object(s, "off_serials", lambda: {"2"}):                    # turned off on purpose
             self.assertEqual([x["src"] for x in s.map_sources()], ["1090"])
 
@@ -1063,25 +1065,126 @@ class StaleData(unittest.TestCase):
         ais = {"serial": "3", "band": "162 MHz", "service": "ais-catcher", "aircraft_json": None}
         with mock.patch.object(s, "DONGLES", [ais]), mock.patch.object(s, "map_ships", return_value=[]):
             for ago, want in ((2, (True, 2)), (60, (False, 60))):
-                with mock.patch.dict(s._ships_cache, ok=time.time() - ago):
+                with mock.patch.dict(s._ships_cache, ok=time.monotonic() - ago):
                     self.assertEqual([(x["ok"], x["age"]) for x in s.map_sources()], [want])
-            with mock.patch.dict(s._ships_cache, ok=0.0):
+            with mock.patch.dict(s._ships_cache, ok=None):
                 self.assertEqual([(x["ok"], x["age"]) for x in s.map_sources()], [(False, None)])
 
-    def test_status_page_says_which_decoder_stopped(self):
-        self.write("1090", 3600)
-        self.write("UAT", 1)
-        now = time.time()
+    def cards(self):
+        now = time.monotonic()
         q = {"1": collections.deque([now]), "2": collections.deque([now])}
         empty = {"1": collections.deque(), "2": collections.deque()}
         usb = {x: {"usb_port": "1-1." + x, "serial": x} for x in ("1", "2")}
         with mock.patch.object(s, "stamps", q), mock.patch.object(s, "up_stamps", empty), mock.patch.object(s, "down_stamps", empty), \
                 mock.patch.object(s, "last_msg", {"1": now, "2": now}), mock.patch.object(s, "usb_dongles", return_value=usb), \
                 mock.patch.object(s, "usb_list", return_value=[]), mock.patch.object(s, "service_state", return_value="active"):
-            one, two = s.status()["dongles"]
+            return s.status()["dongles"]
+
+    def test_status_page_says_which_decoder_stopped(self):
+        self.write("1090", 3600)
+        self.write("UAT", 1)
+        one, two = self.cards()
         self.assertEqual((one["state"], one["label"], one["not_updating"]), ("amber", "DECODER NOT UPDATING", True))
         self.assertNotIn("aircraft", one)
         self.assertEqual((two["state"], two["label"], two["not_updating"], two["aircraft"]), ("green", "RECEIVING", False, 2))
+
+    def test_a_missing_list_is_not_receiving(self):
+        """dump978-fa hears messages, but skyaware978 has stopped, so there's no aircraft list."""
+        self.write("1090", 1)
+        self.assertEqual([c["label"] for c in self.cards()], ["RECEIVING", "RECEIVING"])        # it may just be starting
+        s._no_list[self.files["UAT"]] -= s.AIRCRAFT_STALE + 1
+        one, two = self.cards()
+        self.assertEqual((one["label"], two["label"], two["state"], two["not_updating"]), ("RECEIVING", "DECODER NOT UPDATING", "amber", True))
+        self.write("UAT", 1)                        # back again, and the next gap gets its own grace period
+        self.assertEqual(self.cards()[1]["label"], "RECEIVING")
+        os.remove(self.files["UAT"])
+        self.assertEqual(self.cards()[1]["label"], "RECEIVING")
+
+
+class ClockSetBack(unittest.TestCase):
+    """The Pi's clock is put back an hour. Nothing old may look new until it catches up."""
+    AIS = {"serial": "3", "name": "AIS", "band": "162 MHz", "service": "ais-catcher", "feed_port": 3, "quiet_after": 180, "aircraft_json": None}
+
+    def setUp(self):
+        self.mono, self.wall, self.answers, self.asked = 5000.0, 1.8e9, True, 0
+        self.age = 2
+
+        def urlopen(url, timeout=None):
+            self.asked += 1
+            if not self.answers:
+                raise OSError("stopped")
+            return io.BytesIO(json.dumps({"dynamic": [[366000001, 47.6, -122.4, 1, 0, 0, 5, 0, 0, self.age]]}).encode())
+        for p in (mock.patch.object(s, "DONGLES", [self.AIS]), mock.patch.object(s, "off_serials", lambda: set()),
+                  mock.patch.object(s, "_ships_cache", {"t": None, "ok": None, "data": []}),
+                  mock.patch.object(s, "last_msg", {"3": None}),
+                  mock.patch.object(s.urllib.request, "urlopen", urlopen),
+                  mock.patch.object(s.time, "time", side_effect=lambda: self.wall),
+                  mock.patch.object(s.time, "monotonic", side_effect=lambda: self.mono)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def later(self, seconds, clock=0):
+        self.mono += seconds
+        self.wall += seconds + clock
+
+    def test_ships_keep_updating(self):
+        s.map_ships()
+        self.later(10, clock=-3600)
+        self.age = 7
+        self.assertEqual([v["age"] for v in s.map_ships()], [7])
+        self.assertEqual(self.asked, 2)
+
+    def test_the_map_still_notices_ais_catcher_stopping(self):
+        s.map_ships()
+        self.answers = False
+        self.later(60, clock=-3600)
+        self.assertEqual([(x["ok"], x["age"]) for x in s.map_sources()], [(False, 60)])
+
+    def test_asked_at_most_every_5_seconds(self):
+        for _ in range(3):
+            s.map_ships()
+            self.later(1)
+        self.assertEqual(self.asked, 1)
+
+    def test_ship_ages_go_on_counting_when_ais_catcher_stops(self):
+        s.map_ships()
+        self.answers = False
+        self.later(100)
+        self.assertEqual([v["age"] for v in s.map_ships()], [102])
+        self.later(10)
+        self.assertEqual([v["age"] for v in s.map_ships()], [112])      # counted once, not added up
+        self.later(20)
+        self.assertEqual(s.map_ships(), [])
+
+    def test_a_silent_radio_is_told_apart_from_a_working_one(self):
+        """AIS-catcher answers either way, so the map also gets the time of the last message."""
+        self.assertEqual([(x["ok"], x["heard"]) for x in s.map_sources()], [(True, None)])
+        s.last_msg["3"] = self.mono
+        self.later(600)
+        self.assertEqual([(x["ok"], x["heard"]) for x in s.map_sources()], [(True, 600)])
+
+    def test_a_silent_radio_is_not_receiving(self):
+        with mock.patch.object(s, "stamps", {"3": collections.deque([self.mono])}), mock.patch.object(s, "up_stamps", {"3": collections.deque()}), \
+                mock.patch.object(s, "down_stamps", {"3": collections.deque()}), mock.patch.object(s, "usb_dongles", return_value={"3": {"usb_port": "1-1.3"}}), \
+                mock.patch.object(s, "usb_list", return_value=[]), mock.patch.object(s, "service_state", return_value="active"):
+            s.last_msg["3"] = self.mono
+            self.assertEqual(s.status()["dongles"][0]["label"], "RECEIVING")
+            self.later(300, clock=-3600)
+            card = s.status()["dongles"][0]
+        self.assertEqual((card["label"], card["last_age"], card["per_min"]), ("PLUGGED IN - no signal", 300, 0))
+
+
+class UatRestart(unittest.TestCase):
+    def test_the_program_that_writes_the_list_is_restarted_too(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            open(os.path.join(tmp, "dump978-fa"), "w").close()
+            real = os.open
+            with mock.patch.object(s.os, "open", lambda p, *a, **k: real(tmp if p == "/run/sdr-status/restart" else p, *a, **k)), \
+                    mock.patch("builtins.print"), \
+                    mock.patch.object(s.subprocess, "run", return_value=mock.Mock(returncode=0, stderr="")) as run:
+                s.restart_helper()
+        self.assertEqual([c.args[0] for c in run.call_args_list],
+                         [["systemctl", "restart", "dump978-fa.service"], ["systemctl", "restart", "skyaware978.service"]])
 
 
 class Compression(unittest.TestCase):

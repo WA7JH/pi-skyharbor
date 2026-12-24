@@ -38,7 +38,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = 8095
-VERSION = "2.10.0"
+VERSION = "2.10.1"
 
 # One entry per dongle, matched by the serial number written to its EEPROM.
 # The installer writes /opt/sdr-status/dongles.json; these are the defaults.
@@ -62,7 +62,9 @@ stamps = {d["serial"]: collections.deque() for d in DONGLES}
 # UAT only: ground-station uplinks ("+" lines) and aircraft downlinks ("-" lines).
 up_stamps = {d["serial"]: collections.deque() for d in DONGLES}
 down_stamps = {d["serial"]: collections.deque() for d in DONGLES}
-last_msg = {d["serial"]: 0.0 for d in DONGLES}
+last_msg = {d["serial"]: None for d in DONGLES}
+# These hold time.monotonic(), which keeps going when the Pi's clock is changed. By the ordinary
+# clock, setting it back would make old messages look new until it caught up.
 
 
 def is_uat(d):
@@ -122,7 +124,7 @@ def listen(d):
                             elif line.startswith(b"-"):
                                 down += 1
                     if n:
-                        now = time.time()
+                        now = time.monotonic()
                         with lock:
                             stamps[s].extend([now] * n)
                             up_stamps[s].extend([now] * up)
@@ -173,8 +175,8 @@ def aprs_packet(row, s):
     t = _num(row.get("utime")) or now
     if now - t < 120:                      # live packet (not one replayed at start-up)
         with lock:
-            stamps[s].append(now)
-            last_msg[s] = now
+            stamps[s].append(time.monotonic())
+            last_msg[s] = time.monotonic()
     lat, lon = _num(row.get("latitude")), _num(row.get("longitude"))
     if lat is None or lon is None or (lat == 0 and lon == 0) or now - t > APRS_KEEP:
         return
@@ -526,6 +528,20 @@ def aircraft_file(path, now=None):
     return j, max(0, round(age)), True
 
 
+_no_list = {}                 # path -> time.monotonic() when its aircraft list was first found missing
+
+
+def list_stopped(path, age, fresh):
+    """True if a decoder isn't keeping its aircraft list up to date. A missing list gets a short
+    grace period, because there isn't one for a moment each time a decoder starts."""
+    if fresh:
+        _no_list.pop(path, None)
+        return False
+    if age is not None:
+        return True
+    return time.monotonic() - _no_list.setdefault(path, time.monotonic()) > AIRCRAFT_STALE
+
+
 def aircraft_counts(path):
     """(aircraft, aircraft with a position), or None if the decoder isn't keeping its list up to date."""
     j, _, fresh = aircraft_file(path)
@@ -535,8 +551,15 @@ def aircraft_counts(path):
     return len(ac), sum(1 for a in ac if "lat" in a)
 
 
+def heard_ago(serial):
+    """Seconds since this radio's last message, or None if there hasn't been one."""
+    with lock:
+        last = last_msg.get(serial)
+    return None if last is None else round(time.monotonic() - last)
+
+
 def status():
-    now = time.time()
+    now, wall = time.monotonic(), time.time()
     usb, listed = usb_dongles(), usb_list()
     for u in listed:                     # of radios that share a serial, show the one that's working
         if u.get("in_use") and u["serial"] in usb:
@@ -553,14 +576,13 @@ def status():
             per_min = len(q)
             up_min, down_min = len(up_stamps[s]), len(down_stamps[s])
             per_10s = sum(1 for t in q if t >= now - 10)
-            last = last_msg[s]
         u = usb.get(s)
         svc = service_state(d["service"])
-        age = round(now - last) if last else None
+        age = heard_ago(s)
         data_age, stopped = None, False
         if d.get("aircraft_json"):
             _, data_age, fresh = aircraft_file(d["aircraft_json"])
-            stopped = data_age is not None and not fresh
+            stopped = list_stopped(d["aircraft_json"], data_age, fresh)
         if not u and s in off:
             state, label = "amber", "USB PORT TURNED OFF"
         elif not u:
@@ -582,7 +604,7 @@ def status():
             card["uplinks_per_min"], card["downlinks_per_min"] = up_min, down_min
         if d["service"] == APRS_SERVICE:
             with lock:
-                card["stations"] = sum(1 for v in aprs_stations.values() if now - v["heard"] < 3600)
+                card["stations"] = sum(1 for v in aprs_stations.values() if wall - v["heard"] < 3600)
         if d.get("aircraft_json") and u:
             c = aircraft_counts(d["aircraft_json"])
             if c:
@@ -620,7 +642,7 @@ LOGO_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 200" role
 # ---------------------------------------------------------------- map ---------
 # The map reads what the decoders already publish; it changes nothing in them.
 AIS_WEB = "http://127.0.0.1:8100"   # AIS-catcher's built-in web server
-_ships_cache = {"t": 0.0, "ok": 0.0, "data": []}
+_ships_cache = {"t": None, "ok": None, "data": []}     # times are time.monotonic(); the ages in data are as of "ok"
 
 
 def _load_json(path):
@@ -726,12 +748,19 @@ def ship_kind(mmsi, shiptype):
 
 
 def map_ships():
-    """Ships from AIS-catcher's /api/ships_array.json, cached for 5 seconds."""
+    """Ships from AIS-catcher's /api/ships_array.json, cached for 5 seconds. Their ages are as of now."""
     if not any(d.get("service") == "ais-catcher" for d in DONGLES):
         return []
-    now = time.time()
-    if now - _ships_cache["t"] < 5:
-        return _ships_cache["data"]
+    now = time.monotonic()
+    if _ships_cache["t"] is None or now - _ships_cache["t"] >= 5:
+        _load_ships(now)
+        now = time.monotonic()
+    ok = _ships_cache["ok"]
+    older = round(now - ok) if ok is not None else 0
+    return [dict(v, age=v["age"] + older if v["age"] is not None else None) for v in _ships_cache["data"]]
+
+
+def _load_ships(now):
     ships = []
     try:
         with urllib.request.urlopen(AIS_WEB + "/api/ships_array.json", timeout=3) as r:
@@ -754,9 +783,9 @@ def map_ships():
         _ships_cache["ok"] = now
     except Exception:
         # keep showing the last good list for 2 minutes if AIS-catcher hiccups
-        ships = _ships_cache["data"] if now - _ships_cache["ok"] < 120 else []
+        ok = _ships_cache["ok"]
+        ships = _ships_cache["data"] if ok is not None and now - ok < 120 else []
     _ships_cache.update(t=now, data=ships)
-    return ships
 
 
 def station():
@@ -773,13 +802,13 @@ def station():
     return None
 
 
-_station = {"v": None, "t": 0.0}
+_station = {"v": None, "t": None}
 
 
 def get_station():
     """The receiver's location, looked up at most once a minute until found."""
-    now = time.time()
-    if _station["v"] is None and now - _station["t"] > 60:
+    now = time.monotonic()
+    if _station["v"] is None and (_station["t"] is None or now - _station["t"] > 60):
         _station.update(v=station(), t=now)
     return _station["v"]
 
@@ -801,13 +830,15 @@ def map_sources():
         if d["serial"] in off:              # turned off on the Status page: nothing is expected
             continue
         if d.get("aircraft_json"):
-            _, age, ok = aircraft_file(d["aircraft_json"])
-            out.append({"src": "UAT" if is_uat(d) else "1090", "ok": ok, "age": age})
+            _, age, fresh = aircraft_file(d["aircraft_json"])
+            out.append({"src": "UAT" if is_uat(d) else "1090", "ok": not list_stopped(d["aircraft_json"], age, fresh), "age": age})
         elif d.get("service") == "ais-catcher":
             map_ships()                     # looks again if it's been 5 seconds
             got = _ships_cache["ok"]
-            age = max(0, round(time.time() - got)) if got else None
-            out.append({"src": "AIS", "ok": age is not None and age <= AIRCRAFT_STALE, "age": age})
+            age = round(time.monotonic() - got) if got is not None else None
+            # "age" is when AIS-catcher last answered, which it does even with a radio that hears nothing.
+            # "heard" is the last message, which is what the map shows. A quiet spell is normal for ships.
+            out.append({"src": "AIS", "ok": age is not None and age <= AIRCRAFT_STALE, "age": age, "heard": heard_ago(d["serial"])})
     return out
 
 
@@ -960,6 +991,9 @@ def range_loop():
     changed, saved = False, 0.0
     while True:
         try:
+            for d in DONGLES:                              # so a missing list is noticed with no page open
+                if d.get("aircraft_json"):
+                    list_stopped(d["aircraft_json"], *aircraft_file(d["aircraft_json"])[1:])
             st = get_station()
             if st:
                 for d in DONGLES:
@@ -1192,8 +1226,19 @@ border:1px solid #3a4654;color:#e8ecf0;font-size:12px;font-weight:700;text-decor
 .chip.red{border-color:#d9443a}.chip.red i{background:#d9443a}
 #meta{color:#93a0ad;font-size:13px}
 .updb{font-size:12px;font-weight:700;color:#2a1d00;background:#e0a020;border-radius:10px;padding:3px 9px;text-decoration:none}
+.chips.lost .chip{border-color:#3a4654;color:#93a0ad}.chips.lost .chip i{background:#5a6673}
 @media(max-width:600px){.chips{margin-left:0}}
 """
+
+# Comes before each page's own script. Fetches live data, and gives up on a Pi that doesn't answer.
+GET_JS = r"""<script>
+const SH_LOST = 10;          // seconds without an update before a page says it has lost contact
+async function shGet(url) {
+  const stop = new AbortController(), t = setTimeout(() => stop.abort(), 8000);
+  try { const r = await fetch(url, {cache:'no-store', signal:stop.signal}); if (!r.ok) throw new Error(r.status); return await r.json(); }
+  finally { clearTimeout(t); }
+}
+</script>"""
 
 BAR_JS = r"""<script>
 (function(){
@@ -1201,17 +1246,32 @@ const V = window.SH_VIEW || null;
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const SHORT = {'dump1090-fa':'1090', 'dump978-fa':'978', 'ais-catcher':'AIS', 'skyharbor-aprs':'APRS'};
 const rate = n => n >= 1000 ? (n / 1000).toFixed(1) + 'k/min' : n + '/min';
+const opened = performance.now();
+let heard = null, host = '';
+// The chips say what was true when the Pi last answered, so gray them out once it has stopped.
+function fresh() {
+  const lost = (performance.now() - (heard ?? opened)) / 1000 > SH_LOST;
+  document.getElementById('chips').classList.toggle('lost', lost);
+  if (lost) document.getElementById('meta').textContent = (host ? host + ' · ' : '') + 'no contact';
+}
 window.shBar = function(j) {
+  heard = performance.now(); host = j.host; fresh();
   const m = document.getElementById('meta'); if (m) m.textContent = j.host + ' · ' + j.time;
   const ub = document.getElementById('updb'); ub.hidden = !j.update; if (j.update) ub.textContent = 'Update ' + j.update;
   document.getElementById('chips').innerHTML = j.dongles.map(d =>
     `<a class="chip ${esc(d.state)}" href="/status#r-${esc(d.serial)}" title="${esc(d.name + ' · ' + d.band + ': ' + d.label)}"><i></i>${esc(SHORT[d.service] || d.name)}<span>${d.port_off ? 'off' : d.state === 'red' ? 'unplugged' : d.not_updating && d.state === 'amber' ? 'not updating' : d.state === 'amber' ? 'quiet' : rate(d.per_min)}</span></a>`).join('')
     + (j.drones ? `<a class="chip ${esc(j.drones.state)}" href="/status#r-drones" title="${esc('Drones: ' + j.drones.label)}"><i></i>DRONE<span>${j.drones.state === 'red' ? 'unplugged' : j.drones.state === 'amber' ? 'not ready' : j.drones.count + ' heard'}</span></a>` : '');
 };
+let busy = false;
 async function poll() {
-  try { const r = await fetch('/status.json', {cache:'no-store'}); window.shBar(await r.json()); } catch (e) {}
+  if (busy) return;
+  busy = true;
+  try { window.shBar(await shGet('/status.json')); } catch (e) {}
+  busy = false;
 }
-if (!window.SH_OWN_STATUS) { poll(); setInterval(poll, 5000); }
+if (!window.SH_OWN_STATUS) { poll(); setInterval(poll, 5000);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) poll(); }); }
+setInterval(fresh, 1000);
 const btn = document.getElementById('pgbtn'), menu = document.getElementById('pgmenu');
 let loaded = false;
 async function fill() {
@@ -1246,7 +1306,7 @@ def bar(cur, view_title=None):
             + '<span class="pg"><button type="button" class="nav%s" id="pgbtn" aria-haspopup="true" '
               'aria-expanded="false">%s</button><span class="pgmenu" id="pgmenu" role="menu" hidden></span>'
               '</span></nav><span class="chips" id="chips" aria-label="Radios"></span><span id="meta"></span>'
-              '</header>' % (" cur" if view_title else "", pages))
+              '</header>' % (" cur" if view_title else "", pages)) + GET_JS
 
 
 def page(template, cur, view_title=None, **extra):
@@ -1263,7 +1323,8 @@ def page(template, cur, view_title=None, **extra):
 # service (skyharbor-restart, set up by --setup) restarts only the services listed here.
 RESTARTABLE = {
     "dump1090-fa": (["dump1090-fa"], "dump1090-fa, the 1090 MHz decoder"),
-    "dump978-fa": (["dump978-fa"], "dump978-fa, the 978 MHz UAT decoder"),
+    # skyaware978 writes the aircraft list. If it has frozen, restarting only the decoder doesn't help.
+    "dump978-fa": (["dump978-fa", "skyaware978"], "dump978-fa and skyaware978, the 978 MHz UAT decoder and its aircraft list"),
     "ais-catcher": (["ais-catcher"], "AIS-catcher (ships, and its sharing to aiscatcher.org, AIShub and aprs.fi)"),
     "fr24feed": (["fr24feed"], "the Flightradar24 feeder (fr24feed)"),
     "piaware": (["piaware"], "the FlightAware feeder (piaware)"),
@@ -3166,7 +3227,7 @@ def _procs():
 
 
 def home_data():
-    now = time.time()
+    now = time.monotonic()
     if _home_cache["data"] and now - _home_cache["t"] < 10:
         return _home_cache["data"]
     results = {}
@@ -3258,6 +3319,10 @@ font:600 14px system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;cursor:pointe
 .rs:hover{border-color:var(--link)}
 .rs:disabled{opacity:.5;cursor:default}
 .rsmsg{color:var(--dim);font-size:13px}
+/* Lost contact: the cards say how things were, not how they are. */
+.lost .card{border-color:#3a4654;filter:grayscale(1);opacity:.6}
+.lost .card .state{background:#3a4654;color:var(--txt)}
+.lost .card .state::before{content:"Was: "}
 .pulse{animation:p 1s ease-out}
 @keyframes p{from{background:#3a4a3a}to{background:transparent}}
 #others{padding:10px 16px 0;color:var(--amber)}
@@ -3310,7 +3375,7 @@ footer{padding:22px 16px 20px;color:var(--dim);font-size:12px}
 #err{display:none;margin:12px;padding:12px;border-radius:8px;background:var(--red);color:#fff;font-weight:700}
 </style></head><body>
 __BAR__
-<div id="err">Lost contact with the Pi - retrying...</div>
+<div id="err" role="status"></div>
 <h2 style="display:flex;justify-content:space-between;align-items:baseline;gap:12px">Radios <a href="/radios" style="text-transform:none;letter-spacing:0;font-size:14px;color:var(--link);text-decoration:none">Radio setup &rsaquo;</a></h2>
 <main id="cards"></main>
 <div id="others"></div>
@@ -3358,7 +3423,7 @@ function renderStatus(){
   let extra='';
   if(d.uplinks_per_min!==undefined) extra+=`<div class="row"><span>Ground stations (last min)</span><span>${d.uplinks_per_min} msgs</span></div><div class="row"><span>Aircraft msgs (last min)</span><span>${d.downlinks_per_min} msgs</span></div>`;
   if(d.aircraft!==undefined) extra+=`<div class="row"><span>Aircraft (with position)</span><span>${d.aircraft} (${d.with_pos})</span></div>`;
-  if(d.not_updating) extra+=`<div class="row"><span>Aircraft list</span><span>last updated ${ago(d.data_age)}</span></div>`;
+  if(d.not_updating) extra+=`<div class="row"><span>Aircraft list</span><span>${d.data_age===null ? 'missing' : 'last updated ' + ago(d.data_age)}</span></div>`;
   if(d.stations!==undefined) extra+=`<div class="row"><span>Stations heard (last hour)</span><span>${d.stations}</span></div>`;
   if(d.range){
    const what = d.service==='ais-catcher' ? 'ship' : 'aircraft';
@@ -3485,12 +3550,22 @@ document.addEventListener('change', async e => {
  catch(err){ updMsg = 'Could not reach the Pi'; }
  tickUpd();
 });
+const opened = performance.now();
+let got = null, busy = false;
+function contact(){
+ const since = Math.round((performance.now() - (got ?? opened)) / 1000), lost = since > SH_LOST, el = document.getElementById('err');
+ document.body.classList.toggle('lost', lost);
+ el.style.display = lost ? 'block' : 'none';
+ if(lost) el.textContent = got === null ? "Can't reach the Pi - retrying..." : 'Lost contact with the Pi. This is how things were ' + ago(since) + '.';
+}
 async function tick(){
- try{const r=await fetch('/status.json',{cache:'no-store'});
-  S = await r.json();
+ if(busy) return;
+ busy = true;
+ try{S = await shGet('/status.json'); got = performance.now();
   if(loadedV === null) loadedV = S.version; else if(S.version !== loadedV) { location.reload(); return; }
-  renderStatus(); document.getElementById('err').style.display='none'}
- catch(e){document.getElementById('err').style.display='block'}
+  renderStatus()}
+ catch(e){}
+ busy = false; contact();
 }
 async function tickHome(){
  try{const r=await fetch('/home.json',{cache:'no-store'}); H = await r.json(); renderHome();}catch(e){}
@@ -3577,7 +3652,7 @@ function renderWd(w){
  el.innerHTML = h;
 }
 async function tickWd(){ try{ renderWd(await (await fetch('/watchdog.json', {cache:'no-store'})).json()); }catch(e){} }
-tick(); setInterval(tick,2000); tickHome(); setInterval(tickHome,10000); tickUpd(); setInterval(tickUpd,15000); tickWd(); setInterval(tickWd,15000); tickPorts(); setInterval(tickPorts,5000);
+tick(); setInterval(tick,2000); setInterval(contact,1000); document.addEventListener('visibilitychange', () => { if(!document.hidden) tick(); }); tickHome(); setInterval(tickHome,10000); tickUpd(); setInterval(tickUpd,15000); tickWd(); setInterval(tickWd,15000); tickPorts(); setInterval(tickPorts,5000);
 </script></body></html>"""
 
 
@@ -3752,9 +3827,12 @@ function banner() {
   const by = new Map();
   for (const e of em) if (map.hasLayer(e.layer) && (!by.has(e.a.hex) || EMERG[e.a.squawk] && !EMERG[by.get(e.a.hex).a.squawk])) by.set(e.a.hex, e);
   const one = [...by.values()];
-  const html = one.slice(0, 3).map(e => `<div><b>${emText(e.a)}</b><span>${esc(e.name)}</span><button type="button" data-em="${esc(e.key)}">Show on map</button></div>`).join('')
+  const html = one.slice(0, 3).map(e => `<div><b>${emText(e.a)}</b><span>${esc(e.name)}</span><small aria-live="off" data-seen="${e.a.seen_s}"></small><button type="button" data-em="${esc(e.key)}">Show on map</button></div>`).join('')
     + (one.length > 3 ? `<div>and ${one.length - 3} more</div>` : '');
-  if (html === emHtml) return;
+  if (html.replace(/data-seen="[^"]*"/g, '') === emHtml.replace(/data-seen="[^"]*"/g, '')) {     // only the ages have changed
+    document.querySelectorAll('#emerg small').forEach((el, i) => { el.dataset.seen = one[i].a.seen_s; });
+    return;
+  }
   document.getElementById('emerg').innerHTML = emHtml = html; map.invalidateSize();
 }
 document.getElementById('emerg').addEventListener('click', e => {
@@ -3829,6 +3907,7 @@ function render(j) {
     uat ? nuat++ : n1090++;
     const name = a.flight || a.hex.toUpperCase(), label = name + (uat ? ' UAT' : ''), key = 'a' + a.src + a.hex, layer = uat ? layers.uat : layers.a1090;
     if (emText(a)) {
+      a.seen_s = Number(a.seen) || 0;
       em.push({a, name, key, layer});
       upsert(key, layer, [a.lat, a.lon], SYM ? acIcon(key, a, name) : emIcon(a, name), acPopup(a)); markers[key].setZIndexOffset(10000);
       continue;
@@ -3874,13 +3953,15 @@ function render(j) {
     : 'Map not saved on Pi (cache folder not writable)';
 }
 // How old the data is. Counted here every second, so it keeps growing when nothing arrives.
-const LOST = 10;             // seconds without an update before the map says so
 const SRC = {'1090':['Aircraft 1090', 'decoder'], UAT:['Aircraft UAT 978', 'decoder'], AIS:['Ships', 'AIS-catcher']};
 const opened = performance.now();
 let got = null, busy = false, saidErr = '';
 const span = s => s < 90 ? Math.round(s) + ' s' : s < 5400 ? Math.round(s / 60) + ' min' : s < 172800 ? Math.round(s / 3600) + ' h' : Math.round(s / 86400) + ' days';
+// For ships, how long since the last message: AIS-catcher answers even when its radio hears nothing.
+const dataAge = (s, since) => { const a = s.ok && s.heard !== undefined ? s.heard : s.age;
+  return a !== null ? span(a + since) : s.ok && s.heard !== undefined ? 'nothing heard yet' : 'none'; };
 function ages() {
-  const since = (performance.now() - (got ?? opened)) / 1000, lost = since > LOST, src = last && last.sources || [];
+  const since = (performance.now() - (got ?? opened)) / 1000, lost = since > SH_LOST, src = last && last.sources || [];
   const lines = lost ? [got === null ? "Can't reach the Pi - retrying..." : `Lost contact with the Pi. This is where things were ${span(since)} ago.`]
     : src.filter(s => !s.ok).map(s => `${SRC[s.src][0]}: ${SRC[s.src][1]} not updating` + (s.age === null ? '' : ` (last data ${span(s.age + since)} ago)`));
   const box = document.getElementById('err'), text = lines.join('\n');
@@ -3888,18 +3969,16 @@ function ages() {
   box.style.top = mapBox.offsetTop + 12 + 'px';       // below the bar, which is taller on a phone
   box.style.display = lines.length ? 'block' : 'none'; box.className = lost ? '' : 'part';
   mapBox.classList.toggle('old', lost && got !== null);
+  for (const el of document.querySelectorAll('#emerg small')) el.textContent = lost ? `No contact now. Heard ${span(Number(el.dataset.seen) + since)} ago.` : '';
   document.getElementById('ages').innerHTML = src.length ? 'Data age: ' + src.map(s =>
-    `<span class="${s.ok && !lost ? '' : 'bad'}">${s.src === 'UAT' ? '978' : esc(s.src)} ${s.age === null ? 'none' : span(s.age + since)}</span>`).join(' · ') : '';
+    `<span class="${s.ok && !lost ? '' : 'bad'}">${s.src === 'UAT' ? '978' : esc(s.src)} ${dataAge(s, since)}</span>`).join(' · ') : '';
 }
 async function tick() {
   if (busy) return;
   busy = true;
-  const stop = new AbortController(), t = setTimeout(() => stop.abort(), 8000);     // a Pi that hangs isn't answering
-  try { const r = await fetch('map.json', {cache:'no-store', signal:stop.signal});
-    if (!r.ok) throw new Error(r.status);
-    const j = await r.json(); got = performance.now(); render(j); }
+  try { const j = await shGet('map.json'); got = performance.now(); render(j); }
   catch(e) {}
-  clearTimeout(t); busy = false; ages();
+  busy = false; ages();
 }
 tick(); setInterval(tick, 2000); setInterval(ages, 1000);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) tick(); });

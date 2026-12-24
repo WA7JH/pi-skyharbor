@@ -195,7 +195,7 @@ The symbols are [CommsUnit](https://github.com/WA7JH/commsunit)'s. Turn off **Li
 
 Tap any plane or ship for details and links to ADS-B Exchange, FlightAware or MarineTraffic. The checkboxes hide or show each kind, and your phone remembers your choice. The map only reads what your decoders already publish, so it doesn't change anything you feed.
 
-**How old is it?** The bottom of the legend shows the age of each receiver's data, normally a second or two. If a decoder stops for more than 30 seconds, its aircraft come off the map and a message says which one. If the map loses contact with the Pi, everything turns gray and it says how long ago things were there.
+**How old is it?** The bottom of the legend shows the age of each receiver's data, normally a second or two for aircraft. For ships it's the time since the last message, which can be many minutes when it's quiet. If a decoder stops for more than 30 seconds, its aircraft come off the map and a message says which one. If the map loses contact with the Pi, everything turns gray and it says how long ago things were there.
 
 **The map works without internet.** The Pi saves the map software and every piece of background map anyone looks at (in `/var/cache/sdr-status`, up to 500 MB, oldest removed first). After an area has been viewed once, it shows up even if your internet is down, and phones only need to reach the Pi. The legend shows how much is saved. Saved map pieces are refreshed after 30 days when the internet is available.
 
