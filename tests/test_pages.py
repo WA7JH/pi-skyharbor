@@ -117,6 +117,34 @@ class Pages(unittest.TestCase):
         self.page.wait_for_function("!document.querySelector('.old, .chips.lost')", timeout=20000)
         self.assertNotIn("ago", self.page.inner_text("#emerg"))
 
+    def test_radio_setup_lists_an_idle_stick(self):
+        def job(id, short, port):
+            return {"id": id, "title": short, "short": short, "serial": id, "service": "svc-" + id, "configured": bool(port),
+                    "usb_port": port, "waiting_port": None, "product": "SDR", "state": "green", "label": "RECEIVING"}
+        spare = {"serial": "00001090", "pending": False, "usb_port": "1-1.2", "product": "SDR", "of": "Aircraft 1090", "sure": True}
+        data = {"jobs": [job("1090", "Aircraft 1090", "1-1.1"), job("978", "UAT 978", None)], "new": [], "spare": [spare],
+                "dupes": [{"serial": "00001090", "count": 2}], "waiting": 0, "suggest": None, "can_label": True, "busy": False, "result": None}
+        asked = []
+        with mock.patch.object(s, "radios_data", lambda: data), \
+                mock.patch.object(s, "request_label", lambda *a: asked.append(a) or (200, "ok")):
+            self.open("/radios")
+            self.page.wait_for_selector("text=Idle dongle")
+            self.assertIn("Shares 00001090 with Aircraft 1090", self.page.inner_text("#tbl"))
+            self.assertTrue(self.page.is_disabled("[data-port='1-1.2'][data-job='1090']"))
+            self.page.click("[data-port='1-1.2'][data-job='978']")
+            self.assertIn("1-1.2", self.page.inner_text("#dlgbody"))
+            if os.environ.get("SHOT"):
+                self.page.set_viewport_size({"width": 1340, "height": 640})
+                self.page.click("#dlgno")
+                self.page.screenshot(path=os.environ["SHOT"])
+                self.page.click("[data-port='1-1.2'][data-job='978']")
+            self.page.click("#dlgyes")
+            self.page.wait_for_timeout(500)
+            self.assertEqual(asked, [("978", "1-1.2")])
+            spare["sure"] = False                       # neither is in use: listed, but no job to choose
+            self.page.wait_for_selector("text=Can't tell which is in use")
+            self.assertTrue(self.page.is_disabled("[data-port='1-1.2'][data-job='978']"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -134,7 +134,9 @@ On a **Pi 4 Model B**, each port also has a button. **Turn off** disconnects tha
 
 ### Radio setup: replacing or adding a dongle
 
-Open **Status → Radio setup** (or `http://PI:8095/radios`). Plug in the new dongle and it appears, highlighted, with buttons to make it the **Aircraft 1090**, **UAT 978** or **Ships AIS** radio. SkyHarbor asks first, writes the dongle's serial number, then tells you to unplug it and plug it back in (or offers to reboot the Pi). It won't change a dongle that already has a job, unless another one shares its serial.
+Open **Status → Radio setup** (or `http://PI:8095/radios`). Plug in the new dongle and it appears, highlighted, with buttons to make it the **Aircraft 1090**, **UAT 978** or **Ships AIS** radio. SkyHarbor asks first, writes the dongle's serial number, then tells you to unplug it and plug it back in (or offers to reboot the Pi). It also sets that job's program to start whenever the Pi boots. It won't change a dongle that's doing a job.
+
+**Moving a spare dongle to another job?** If it has the same serial as a working radio, it's listed as **Idle**, and you can choose its new job right there.
 
 **Several new dongles at once?** Plug them all in. New ones often share the serial `00000001`, so press **Give each its own number** and they become `SKY00001`, `SKY00002` and so on. Then choose a job for each, and unplug and replug them all once at the end. On a powered hub, unplug the hub from the Pi **and** from its own power for 5 seconds; a reboot isn't enough, because the hub keeps the dongles powered.
 
