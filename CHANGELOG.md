@@ -2,6 +2,32 @@
 
 All notable changes to Pi SkyHarbor Feeder (formerly pi-sdr-feeder). Newest first.
 
+## 2.13.0 — 2026-12-24
+
+**Alerts you can see and test**
+
+- **The Status page has an Alerts section.** It lists each radio with what sets off a phone alert and how it's doing now, and shows the last alert and whether ntfy accepted it.
+- **Send test alert** sends a message to your phone, and says why if it couldn't. ntfy accepting it doesn't prove it reached your phone, so check there.
+- Your ntfy topic isn't shown, because anyone who has it can read your alerts.
+
+**Set up a phone with a QR code**
+
+- **The installer shows a QR code** that opens a setup page on the Pi: get the ntfy app, add SkyHarbor and send a test. On Android, one tap adds it. On an iPhone, you copy the topic and paste it into ntfy.
+- **SkyHarbor picks a topic name that's hard to guess.** If you already have one, it stays.
+- **To add a phone later,** run `sudo python3 /opt/sdr-status/sdr_status.py --add-phone`. The code works for 15 minutes, and the phone must be on the same home network.
+- **Running the installer again no longer turns alerts off.** Leaving the topic blank used to clear it.
+
+**Drones**
+
+- **Phone alerts now cover the drone receiver:** if it drops off USB or stops sending, and when it's back. Hearing no drones is normal, so that doesn't count.
+- The Drones card says where the receiver is, such as "Hub, socket 7".
+- Setting up a real ESP32-S3 board from the Status page has now worked on a Pi 4 with Bookworm. Hearing a real drone hasn't been tested yet.
+
+**For other apps**
+
+- There's a new `alerts.json`. In `status.json`, `drones` has a new `places` list. Nothing was renamed or removed.
+- Tested with a pretend ntfy server and with the pages in Chrome, not on a real Pi or phone. The QR codes were compared with another program's.
+
 ## 2.12.3 — 2026-12-24
 
 - **Drone setup works on Raspberry Pi OS Bookworm.** `--setup-drones` stopped with "Unable to locate package esptool", because Bookworm doesn't have that program. SkyHarbor now installs its own copy, version 4.8.1, in `/opt/sdr-status/esptool`.

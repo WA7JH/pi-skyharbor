@@ -18,6 +18,7 @@ import functools
 import glob
 import gzip
 import hashlib
+import hmac
 import html
 import importlib.util
 import ipaddress
@@ -25,6 +26,8 @@ import json
 import math
 import os
 import re
+import secrets
+import select
 import shutil
 import signal
 import socket
@@ -38,7 +41,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = 8095
-VERSION = "2.12.3"
+VERSION = "2.13.0"
 
 # One entry per dongle, matched by the serial number written to its EEPROM.
 # The installer writes /opt/sdr-status/dongles.json; these are the defaults.
@@ -335,7 +338,7 @@ def drone_card():
     rx, boards = _drones["rx"], esp32_boards()
     state, detail = rx.state["esp32"] if rx else ("error", _drones["error"] or "not started")
     paused = os.path.exists(DRONE_PAUSE)
-    heard = rx.snapshot(DRONE_KEEP) if rx else []
+    heard, hubs = rx.snapshot(DRONE_KEEP) if rx else [], usb_hubs()
     # A board that's plugged in but not sending Remote ID data either needs its program, or is for something else.
     blank = state == "error" and "no Remote ID data" in detail
     if paused:
@@ -352,7 +355,7 @@ def drone_card():
         color, label = "amber", "NOT LISTENING"
     ages = [time.time() - d["ts"] / 1000 for d in heard]
     return {"state": color, "label": label, "detail": detail if color != "green" else "", "count": len(heard),
-            "last_age": round(min(ages)) if ages else None, "boards": boards, "pilots": pilots_shown(),
+            "last_age": round(min(ages)) if ages else None, "boards": boards, "places": [usb_place(b, hubs) or b for b in boards], "pilots": pilots_shown(),
             "can_flash": blank and not paused and len(boards) == 1 and restart_ready() and os.path.exists(DRONE_FW),
             "result": drone_result()}
 
@@ -1464,6 +1467,9 @@ def restart_helper():
             except Exception as e:
                 print("numbering failed: %r" % e)
             continue
+        if n == TEST_REQUEST:
+            send_test_alert()
+            continue
         if n == UPDATE_REQUEST:
             try:
                 install_update()
@@ -1531,8 +1537,9 @@ QUIET_ALERT_MINUTES_AIS=180
 QUIET_ALERT_MINUTES_978=1440
 QUIET_ALERT_MINUTES_APRS=360
 
-# Phone alerts with ntfy (free): install the ntfy app, subscribe to a topic name that
-# nobody could guess (for example skyharbor-yourcall-x7k2q9), and put it here.
+# Phone alerts with ntfy (free). The easy way is to run this and scan the QR code:
+#   sudo python3 /opt/sdr-status/sdr_status.py --add-phone
+# It picks a topic name that nobody could guess, and writes it here.
 NTFY_SERVER=https://ntfy.sh
 NTFY_TOPIC=
 NTFY_TOKEN=
@@ -1607,7 +1614,13 @@ def wd_log(event, text, health):
         pass
 
 
-def wd_alert(c, title, text, urgent=False):
+ALERT_FILE = os.path.join(WATCHDOG_DIR, "last-alert.json")     # written by root, readable by the status page
+TEST_REQUEST = "skyharbor-testalert"
+_alert = {"requested": 0.0}
+
+
+def wd_alert(c, title, text, urgent=False, test=False):
+    """Send a phone alert, and note for the Status page how that went."""
     topic = c.get("NTFY_TOPIC", "")
     if not topic:
         return
@@ -1618,11 +1631,277 @@ def wd_alert(c, title, text, urgent=False):
                "User-Agent": USER_AGENT}
     if c.get("NTFY_TOKEN"):
         headers["Authorization"] = "Bearer " + c["NTFY_TOKEN"]
+    why = ""
     try:
         req = urllib.request.Request(url, data=text.encode(), headers=headers, method="POST")
         urllib.request.urlopen(req, timeout=10).close()
-    except (OSError, ValueError) as e:
-        print("ntfy alert not sent: %r" % e)
+    except urllib.error.HTTPError as e:
+        why = "ntfy refused it (error %d)" % e.code
+    except (OSError, ValueError):
+        why = "the Pi couldn't reach ntfy"
+    if why:
+        print("ntfy alert not sent: %s" % why)
+    _note_alert({"time": time.time(), "title": title, "ok": not why, "why": why, "test": test})
+
+
+def _note_alert(note):
+    try:
+        with open(ALERT_FILE + ".new", "w") as f:
+            json.dump(note, f)
+        os.chmod(ALERT_FILE + ".new", 0o644)
+        os.replace(ALERT_FILE + ".new", ALERT_FILE)
+    except OSError as e:
+        print("alert not noted: %r" % e)
+
+
+def send_test_alert():
+    """Root helper: the Send test alert button."""
+    c = wd_conf()
+    if c.get("NTFY_TOPIC"):
+        wd_alert(c, "Test", "SkyHarbor's phone alerts are working.", test=True)
+    else:
+        _note_alert({"time": time.time(), "title": "Test", "ok": False, "why": "phone alerts aren't set up", "test": True})
+
+
+def last_alert():
+    a = _load_json(ALERT_FILE)
+    return a if isinstance(a, dict) and isinstance(a.get("time"), (int, float)) else None
+
+
+def test_busy():
+    last = last_alert()
+    return time.time() - _alert["requested"] < 45 and not (last and last["time"] >= _alert["requested"])
+
+
+def request_test():
+    """Returns (http status, message)."""
+    if not restart_ready():
+        return 503, "Test alerts aren't set up on this Pi yet"
+    with lock:
+        wait = 10 - (time.time() - _alert["requested"])
+        if test_busy() or wait > 0:
+            return 429, "A test was just sent. Try again in a few seconds"
+        before, _alert["requested"] = _alert["requested"], time.time()
+    try:
+        open(os.path.join(RESTART_DIR, TEST_REQUEST), "w").close()
+    except OSError:
+        _alert["requested"] = before
+        return 503, "Couldn't pass the request on"
+    return 200, "Sending..."
+
+
+def alerts_data():
+    """For the Status page: which radios send phone alerts, about what, and how each is doing. The ntfy
+    topic isn't in here: whoever has it can read the alerts."""
+    w = _load_json(WATCHDOG_STATUS)
+    w = w if isinstance(w, dict) else {}
+    quiet, trouble, st = w.get("quiet") or {}, w.get("trouble") or {}, status()
+    radios = []
+    for card in st["dongles"]:
+        s, unit = card["serial"], card["service"]
+        minutes, told = quiet.get(unit) or 0, trouble.get(s) or {}
+        state, text = "ok", "OK now"
+        if card.get("power_off") or card["port_off"]:
+            state, text = "off", "Paused, because you turned it off"
+        elif s in w.get("missing", []):
+            state, text = "bad", "Gone from USB"
+        elif s in w.get("not_watched", []):
+            state, text = "off", "Paused, because its program is turned off"
+        elif told.get("told") == "stopped":
+            state, text = "bad", "Its program won't stay running"
+        elif told.get("told") == "quiet":
+            state, text = "bad", "Hears nothing"
+        elif not card["usb_port"]:
+            state, text = "wait", "Not found on USB. An alert follows if it stays that way"
+        elif minutes and s not in w.get("heard", []) and card["last_age"] is None:
+            state, text = "wait", "The silence alert starts once it hears something"
+        radios.append({"name": card["name"], "quiet": minutes, "state": state, "text": text, "kind": "radio",
+                       "at": told.get("at") if state == "bad" else None})
+    d, told = st["drones"], w.get("drone") or {}
+    if d:
+        state, text = ("bad", "Not working") if told.get("told") else ("off", "Paused, because you turned it off") if drone_is_off() \
+            else ("ok", "OK now") if d["state"] == "green" else ("wait", "Alerts start once the receiver is listening")
+        radios.append({"name": "Drones", "quiet": 0, "state": state, "text": text, "kind": "drones", "at": told.get("at") if state == "bad" else None})
+    fresh = time.time() - w.get("last_run", 0) < 180
+    return {"on": bool(w.get("alerts")), "running": bool(fresh and w.get("enabled")), "last": last_alert(), "radios": radios,
+            "can_test": bool(w.get("alerts")) and restart_ready(), "busy": test_busy()}
+
+
+# ---------------------------------------------------------------- phone setup --
+# "sudo python3 sdr_status.py --add-phone" (the installer runs it too) shows a QR code that opens a
+# page on this Pi. It walks people through getting the ntfy app, subscribing and sending a test.
+# The topic works like a password, so the page only gives it out for the code in the QR code, which
+# stops working after PHONE_MINUTES or too many wrong tries.
+PHONE_FILE = "/run/skyharbor/phone-setup.json"      # only root and the status page can read it
+PHONE_MINUTES, PHONE_TRIES = 15, 20
+CODE_CHARS = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"     # nothing that looks like something else
+_phone = {"code": "", "wrong": 0}
+
+
+def qr_code(text):
+    """A QR code as rows of True (dark) and False. Always version 4, level L, mask 0: up to 78 bytes."""
+    data, n = text.encode(), 33
+    if len(data) > 78:
+        raise ValueError("too long for this QR code")
+    bits = "0100" + format(len(data), "08b") + "".join(format(x, "08b") for x in data) + "0000"
+    bits += "0" * (-len(bits) % 8)
+    words = [int(bits[i:i + 8], 2) for i in range(0, len(bits), 8)][:80]
+    words += [(0xEC, 0x11)[i % 2] for i in range(80 - len(words))]
+    exp, log, x = [0] * 512, [0] * 256, 1                    # error correction: Reed-Solomon, 20 bytes
+    for i in range(255):
+        exp[i] = exp[i + 255] = x
+        log[x] = i
+        x = x << 1 ^ (0x11D if x & 0x80 else 0)
+    gen = [1]
+    for i in range(20):
+        gen = [(exp[log[a] + i] if a else 0) ^ b for a, b in zip([0] + gen, gen + [0])]
+    rest = words + [0] * 20
+    for i in range(80):
+        if rest[i]:
+            for j, g in enumerate(gen):
+                rest[i + j] ^= exp[log[rest[i]] + log[g]] if g and j else 0
+            rest[i] = 0
+    stream = "".join(format(w, "08b") for w in words + rest[80:]) + "0" * 7
+    m = [[None] * n for _ in range(n)]
+    for r0, c0 in ((0, 0), (0, n - 7), (n - 7, 0)):          # the three big squares, with a light edge
+        for r in range(max(0, r0 - 1), min(n, r0 + 8)):
+            for c in range(max(0, c0 - 1), min(n, c0 + 8)):
+                m[r][c] = max(abs(r - r0 - 3), abs(c - c0 - 3)) in (0, 1, 3)
+    for r in range(24, 29):                                  # the small one
+        for c in range(24, 29):
+            m[r][c] = max(abs(r - 26), abs(c - 26)) != 1
+    for i in range(8, n - 8):
+        m[6][i] = m[i][6] = i % 2 == 0
+    fmt = [x == "1" for x in "111011111000100"]              # says level L, mask 0
+    for i in range(15):
+        r, c = (8, (0, 1, 2, 3, 4, 5, 7, 8)[i]) if i < 8 else ((7, 5, 4, 3, 2, 1, 0)[i - 8], 8)
+        m[r][c] = fmt[i]
+        r, c = (n - 1 - i, 8) if i < 7 else (8, n - 15 + i)
+        m[r][c] = fmt[i]
+    m[n - 8][8] = True
+    pos, up = 0, True
+    for right in [c for c in range(n - 1, 0, -2) if c > 6] + [5, 3, 1]:
+        for r in range(n - 1, -1, -1) if up else range(n):
+            for c in (right, right - 1):
+                if m[r][c] is None:
+                    m[r][c] = (stream[pos] == "1") != ((r + c) % 2 == 0)
+                    pos += 1
+        up = not up
+    return m
+
+
+def qr_lines(text):
+    """The QR code for a terminal, two rows to a line, black on white whatever the terminal's colors."""
+    m = qr_code(text)
+    wide = len(m) + 8
+    rows = [[False] * wide] * 4 + [[False] * 4 + r + [False] * 4 for r in m] + [[False] * wide] * 5
+    return ["\033[30;107m" + "".join({(0, 0): " ", (1, 0): "\u2580", (0, 1): "\u2584", (1, 1): "\u2588"}[bool(a), bool(b)]
+                                     for a, b in zip(rows[i], rows[i + 1])) + "\033[0m" for i in range(0, len(rows) - 1, 2)]
+
+
+def my_address():
+    """This Pi's address on the home network. Nothing is sent: it only asks which way traffic would go."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as x:
+            x.connect(("192.0.2.1", 9))
+            return x.getsockname()[0]
+    except OSError:
+        return socket.gethostname() + ".local"
+
+
+def set_wd_conf(key, value):
+    """As root: change one line of the watchdog's settings and leave the rest alone."""
+    with open(WATCHDOG_CONF) as f:
+        lines = f.read().splitlines()
+    at = [i for i, x in enumerate(lines) if x.split("=")[0].strip() == key]
+    if at:
+        lines[at[-1]] = "%s=%s" % (key, value)
+    else:
+        lines.append("%s=%s" % (key, value))
+    fd = os.open(WATCHDOG_CONF + ".new", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    os.replace(WATCHDOG_CONF + ".new", WATCHDOG_CONF)
+
+
+def start_phone_setup():
+    """As root: pick a topic if there isn't one yet, and make a new code. Returns the code."""
+    topic = wd_conf().get("NTFY_TOPIC", "")
+    if not topic:
+        topic = "skyharbor-" + "".join(secrets.choice("abcdefghjkmnpqrstuvwxyz23456789") for _ in range(16))
+        set_wd_conf("NTFY_TOPIC", topic)
+    c = wd_conf()
+    code = "".join(secrets.choice(CODE_CHARS) for _ in range(6))
+    os.makedirs(os.path.dirname(PHONE_FILE), mode=0o755, exist_ok=True)
+    fd = os.open(PHONE_FILE + ".new", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump({"code": code, "until": time.monotonic() + PHONE_MINUTES * 60, "topic": topic,
+                   "server": c.get("NTFY_SERVER") or "https://ntfy.sh", "sign_in": bool(c.get("NTFY_TOKEN"))}, f)
+    try:
+        page = os.stat("/run/sdr-status")                    # its folder belongs to the user the page runs as
+        os.chown(PHONE_FILE + ".new", page.st_uid, page.st_gid)
+    except OSError:
+        pass
+    os.replace(PHONE_FILE + ".new", PHONE_FILE)
+    summary = _load_json(WATCHDOG_STATUS)
+    if isinstance(summary, dict):
+        _save_status(dict(summary, alerts=True))             # don't wait a minute to show that alerts are on
+    return code
+
+
+def add_phone():
+    """sudo python3 sdr_status.py --add-phone : show a QR code that sets up alerts on a phone."""
+    need_root("--add-phone")
+    if not os.path.exists(WATCHDOG_CONF) or not os.path.exists(HELPER_PATH_UNIT):
+        raise SystemExit("Run this first:  sudo python3 /opt/sdr-status/sdr_status.py --setup")
+    code, began = start_phone_setup(), time.time()
+    page = "http://%s:%d/phone" % (my_address(), PORT)
+    print("\nScan this with your phone's camera. Your phone needs to be on the same home\nnetwork as this Pi.\n")
+    try:
+        print("\n".join(qr_lines(page + "?code=" + code)))
+    except (ValueError, UnicodeEncodeError):
+        print("(This terminal can't show the QR code.)")
+    print("\nNo camera, or it won't scan? Open this on your phone:  %s\nand enter the code  %s\n\n"
+          "The code works for %d minutes." % (page, code, PHONE_MINUTES))
+    try:
+        keys = open("/dev/tty")
+    except OSError:
+        return
+    with keys:
+        print("Waiting for your test alert... press Enter to skip.", flush=True)
+        while time.time() - began < PHONE_MINUTES * 60:
+            last = last_alert()
+            if last and last.get("test") and last["time"] >= began:
+                if last["ok"]:
+                    print("The test alert was sent. If it's on your phone, you're done.")
+                    return
+                print("The test alert didn't go out: %s. Try again on your phone, or press Enter to skip." % last["why"], flush=True)
+                began = time.time()
+            if select.select([keys], [], [], 1)[0]:
+                keys.readline()
+                return
+
+
+def phone_request(req):
+    """The phone page's requests, which all need the code. Returns (http status, reply)."""
+    now, data = time.monotonic(), _load_json(PHONE_FILE)
+    live = isinstance(data, dict) and isinstance(data.get("code"), str) and now < data.get("until", 0)
+    if live and data["code"] != _phone["code"]:
+        _phone.update(code=data["code"], wrong=0)
+    if not live or _phone["wrong"] >= PHONE_TRIES:
+        return 410, {"message": "That code has run out. For a new one, run this on the Pi: "
+                                "sudo python3 /opt/sdr-status/sdr_status.py --add-phone"}
+    given = "".join(str(req.get("code") or "").upper().split())
+    if not hmac.compare_digest(given.encode(), data["code"].encode()):
+        _phone["wrong"] += 1
+        return 403, {"message": "That code isn't right. Check it on the Pi's screen."}
+    if req.get("action") == "test":
+        code, message = request_test()
+        return code, {"message": message}
+    if req.get("action") == "result":
+        last = last_alert()
+        return 200, {"busy": test_busy(), "last": last if last and last.get("test") else None}
+    return 200, {"server": data["server"], "topic": data["topic"], "sign_in": data["sign_in"]}
 
 
 # ---------------------------------------------------------------- USB ports ----
@@ -2729,11 +3008,19 @@ def _restart(unit):
     return "ok" if r.returncode == 0 else (r.stderr.strip()[-200:] or "failed")
 
 
-def _page_cards():
+def _page_status():
     try:
         with urllib.request.urlopen("http://127.0.0.1:%d/status.json" % PORT, timeout=5) as r:
-            return {d["serial"]: d for d in json.load(r).get("dongles", [])}
-    except (OSError, ValueError, KeyError):
+            j = json.load(r)
+            return j if isinstance(j, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _page_cards():
+    try:
+        return {d["serial"]: d for d in _page_status().get("dongles", [])}
+    except (KeyError, TypeError):
         return {}
 
 
@@ -2841,7 +3128,7 @@ def watch_trouble(st, c, d, plugged, cards, warn, good):
         m["since"], m["mute"] = now, None
     if m["down"] >= STOPPED_CHECKS or len(m["crashes"]) >= CRASHES:
         if m["told"] != "stopped":
-            m["told"] = "stopped"
+            m["told"], m["at"] = "stopped", time.time()
             warn("STOPPED", "%s isn't running" % d.get("name", "radio"),
                  "%s is plugged in, but its program %s won't stay running" % (name, unit), True)
         return
@@ -2858,12 +3145,38 @@ def watch_trouble(st, c, d, plugged, cards, warn, good):
         m["told"] = ""
         good("%s is running again" % name)
     elif silent is not None and limit > 0 and silent >= limit and not m["told"]:
-        m["told"] = "quiet"
+        m["told"], m["at"] = "quiet", time.time()
         warn("QUIET", "%s hears nothing" % d.get("name", "radio"),
              "%s has heard nothing for %d minutes. Check its antenna and cable" % (name, silent // 60), True)
     elif m["told"] == "quiet" and (limit <= 0 or (age is not None and age < limit)):
         m["told"] = ""
         good("%s is hearing traffic again" % name)
+
+
+def drone_is_off():
+    """True if the drone receiver's port, or the hub it's probably on, was turned off from the page."""
+    return bool(load_power()) or any(p.get("pic") in ("Drones", "ESP32", "Hub") for p in list(load_ports_off().values()) + load_sockets_off())
+
+
+def watch_drone(st, card, warn, good):
+    """Alert once if a drone receiver that was listening has gone or stopped, and once more when it's
+    back. Hearing no drones is normal, so that never counts."""
+    if not card:
+        st.pop("drone", None)
+        return
+    m = st.setdefault("drone", {"ok": False, "bad": 0, "told": ""})
+    if os.path.exists(DRONE_PAUSE) or drone_is_off():
+        m["bad"] = 0
+    elif card.get("state") == "green":
+        if m["told"]:
+            good("The drone receiver is listening again")
+        m.update(ok=True, bad=0, told="")
+    elif m["ok"]:
+        m["bad"] += 1
+        if m["bad"] >= STOPPED_CHECKS and not m["told"]:
+            m["told"], m["at"] = "bad", time.time()
+            warn("DRONES", "drone receiver isn't working", "The drone receiver is plugged in, but isn't sending anything"
+                 if card.get("boards") else "The drone receiver is gone from USB", True)
 
 
 def watchdog():
@@ -3069,6 +3382,12 @@ def watchdog():
                     wd_log("BACK", text, hl())
                     wd_alert(c, "%s is OK again" % d.get("name", "radio"), text + ".")
                 watch_trouble(st, c, d, usb, cards, warn, good)
+            page = _page_status() if drones_installed() else {}
+            if "drones" in page:
+                def drones_good(text):
+                    wd_log("BACK", text, hl())
+                    wd_alert(c, "drone receiver is OK again", text + ".")
+                watch_drone(st, page["drones"], warn, drones_good)
         except Exception as e:           # never let this stop the check from being saved
             print("alerts: %r" % e)
 
@@ -3080,6 +3399,10 @@ def watchdog():
                "missing": sorted(s for s, m in st["missing"].items() if m.get("alerted")),
                "off": [d.get("name", d["serial"]) for d in DONGLES if d["serial"] in off and d["serial"] not in usb],
                "connected": connected, "hub_switch": chips,
+               "quiet": {u: wd_num(c, "QUIET_ALERT_MINUTES_" + k) for u, k in QUIET_KEYS.items()},
+               "trouble": {s: {"told": m["told"], "at": m.get("at")} for s, m in (st.get("trouble") or {}).items() if m.get("told")},
+               "heard": sorted(st.get("heard") or {}), "drone": st.get("drone") or {},
+               "not_watched": [d["serial"] for d in DONGLES if d.get("service") and not _svc_enabled(d["service"])],
                "cycles": max((m["cycles"] for m in gone if m["gave_up"]), default=0),
                "gave_up": any(m["gave_up"] for m in gone)}
     _save_status(summary)
@@ -4213,6 +4536,11 @@ font:600 14px system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;cursor:pointe
 .ask.amber{background:#2a2616;border-color:var(--amber)}.ask.green{background:#16261c;border-color:var(--green)}.ask.red{background:#2c1716;border-color:var(--red)}
 .rs.danger{background:#c93a30;border-color:#c93a30;color:#fff}
 #ports button:focus-visible,#ports input:focus-visible{outline:3px solid var(--link);outline-offset:2px}
+#alerts .who{flex:0 0 80px;font-weight:700}
+#alerts .item{align-items:baseline}
+#alerts .item:first-child{align-items:center}
+#alerts .t{font-size:17px}
+#alerts .rs{min-height:44px}
 .grid{padding:0 12px;display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(260px,1fr))}
 a.tile{display:block;background:var(--card);border-radius:12px;padding:14px 16px;color:var(--txt);
 text-decoration:none;border:2px solid transparent}
@@ -4258,6 +4586,9 @@ __BAR__
 </div>
 <h2 id="watchdog">Watchdog</h2>
 <div class="list" id="wd"></div>
+<h2 id="alertsh">Alerts</h2>
+<div class="list" id="alerts"></div>
+<p class="help">You get one alert when something goes wrong, and another when it's working again. Data Off and Pi USB power don't send alerts, because someone did those on purpose.</p>
 <h2 id="pagesh">Pages on this Pi</h2>
 <div id="pages"></div>
 <h2 id="netsh">Your networks</h2>
@@ -4330,7 +4661,7 @@ function droneCard(d){
   <div class="title">Drones</div><div class="band">FAA Remote ID, Wi-Fi and Bluetooth, receive only</div>
   <div class="big">${d.count} <span class="unit">heard in the last minute</span></div>
   <div class="row"><span>Last position</span><span>${ago(d.last_age)}</span></div>
-  <div class="row"><span>USB port</span><span class="mono">${esc(d.boards.join(', ') || '-')}</span></div>
+  <div class="row"><span>USB</span><span title="${esc(d.boards.join(', '))}">${esc((d.places || d.boards).join(', ') || '-')}</span></div>
   ${d.detail ? `<div class="row"><span>Receiver</span><span>${esc(d.detail)}</span></div>` : ''}
   <div class="row"><label class="sw"><input type="checkbox" id="dronepilots"${d.pilots ? ' checked' : ''}><span>Show pilot positions<div class="sub">Off by default. Anyone who can open this page will see them.</div></span></label></div>
   ${d.can_flash ? `<div class="acts"><button type="button" class="rs primary" data-flash="${esc(d.boards[0])}">Set up as drone receiver</button></div>` : ''}
@@ -4579,7 +4910,7 @@ document.addEventListener('change', e => {
  const b = e.target.closest('#ports input[data-hub]'); if(!b) return;
  portPost({hub:b.dataset.hub, key:'own', value:b.checked}).then(([ok, msg]) => { if(!ok) say(msg); portHtml = ''; tickPorts(); });
 });
-const WD_DOT = {'DROPPED':' down', 'GAVE UP':' down', 'NOT RESET':' down', 'SAME SERIAL':' amber', 'POWER CYCLE':' amber', 'RESTART':' amber', 'PORT OFF':' amber', 'PORT ON':'', 'BACK':'', 'STOPPED':' down', 'QUIET':' amber', 'USB POWER OFF':' amber', 'USB POWER ON':''};
+const WD_DOT = {'DROPPED':' down', 'GAVE UP':' down', 'NOT RESET':' down', 'SAME SERIAL':' amber', 'POWER CYCLE':' amber', 'RESTART':' amber', 'PORT OFF':' amber', 'PORT ON':'', 'BACK':'', 'STOPPED':' down', 'DRONES':' down', 'QUIET':' amber', 'USB POWER OFF':' amber', 'USB POWER ON':''};
 function renderWd(w){
  const el = document.getElementById('wd');
  if(!w.installed){ el.innerHTML = `<div class="item"><span class="dot amber"></span><div class="grow">Not set up yet
@@ -4602,6 +4933,40 @@ function renderWd(w){
  el.innerHTML = h;
 }
 async function tickWd(){ try{ renderWd(await (await fetch('/watchdog.json', {cache:'no-store'})).json()); }catch(e){} }
+let A = null, testing = false, testMsg = '';
+const span = m => m < 60 ? m + ' minutes' : m === 60 ? '1 hour' : m % 60 ? (m / 60).toFixed(1) + ' hours' : m / 60 + ' hours';
+function when(t){
+ const d = new Date(t * 1000), day = d.toDateString() === new Date().toDateString() ? 'today' : d.toLocaleDateString([], {month:'short', day:'numeric'});
+ return day + ', ' + d.toLocaleTimeString([], {hour:'numeric', minute:'2-digit'});
+}
+function renderAlerts(){
+ const a = A; if(!a) return;
+ const l = a.last, good = a.on && a.running && !(l && !l.ok), busy = testing || a.busy;
+ const last = !l ? 'No alerts sent yet' : `Last alert: ${l.title}, ${when(l.time)}. ` + (l.ok ? 'ntfy accepted it' + (l.test ? ', so check your phone.' : '.') : `It wasn't sent: ${l.why}.`);
+ const title = !a.on ? 'Phone alerts are off' : a.running ? 'Phone alerts are on' : "Phone alerts are set up, but the watchdog isn't running";
+ const color = {ok:'#4cce78', bad:'#ff8a80', wait:'#f0b040', off:'#93a0ad'};
+ document.getElementById('alerts').innerHTML = `<div class="item"><span class="dot${good ? '' : ' amber'}"></span>
+   <div class="grow"><div class="t">${esc(title)}</div><div class="sub" role="status"${a.on && l ? ` style="color:${l.ok ? color.ok : color.bad}"` : ''}>${a.on ? esc(busy ? 'Sending a test...' : testMsg || last)
+     : 'To set them up with a QR code, run this on the Pi: <code>sudo python3 /opt/sdr-status/sdr_status.py --add-phone</code>'}</div></div>
+   ${a.on ? `<button type="button" class="rs" id="testalert"${busy || !a.can_test ? ' disabled' : ''}>${busy ? 'Sending...' : 'Send test alert'}</button>` : ''}</div>`
+  + (a.on ? a.radios.map(r => `<div class="item"><div class="who">${esc(r.name)}</div><div class="grow">Drops off USB · ${r.kind === 'drones' ? 'stops sending' : 'program stops' + (r.quiet ? ' · silent for ' + span(r.quiet) : '')}
+    <div class="sub" style="color:${color[r.state]}">${esc(r.text)}${r.at ? ', alert sent ' + esc(when(r.at)) : ''}</div></div></div>`).join('') : '');
+}
+async function tickAlerts(){ try{ A = await (await fetch('/alerts.json', {cache:'no-store'})).json(); renderAlerts(); }catch(e){} }
+document.addEventListener('click', async e => {
+ if(!e.target.closest('#testalert') || testing) return;
+ testing = true; testMsg = ''; renderAlerts();
+ try{
+  const r = await fetch('/alerts', {method:'POST', headers:{'Content-Type':'application/json','X-SkyHarbor':'restart'}, body:'{}'}), j = await r.json();
+  if(!r.ok) testMsg = j.message;
+  for(let i = 0; r.ok && i < 45; i++){ await new Promise(ok => setTimeout(ok, 1000)); await tickAlerts(); if(!A.busy) break; }
+  if(r.ok && A.busy) testMsg = 'No answer from the Pi yet';
+ }catch(err){ testMsg = 'Could not reach the Pi'; }
+ testing = false; await tickAlerts(); renderAlerts();
+ const b = document.getElementById('testalert'); if(b) b.focus({preventScroll:true});
+ if(testMsg) setTimeout(() => { testMsg = ''; renderAlerts(); }, 15000);
+});
+tickAlerts(); setInterval(tickAlerts, 15000);
 tick(); setInterval(tick,2000); setInterval(contact,1000); document.addEventListener('visibilitychange', () => { if(!document.hidden) tick(); }); tickHome(); setInterval(tickHome,10000); tickUpd(); setInterval(tickUpd,15000); tickWd(); setInterval(tickWd,15000); tickPorts(); setInterval(tickPorts,5000);
 </script></body></html>"""
 
@@ -5108,6 +5473,96 @@ tick(); setInterval(tick, 2000);
 </script></body></html>"""
 
 
+# What the QR code from --add-phone opens. It gets the topic only in exchange for the code.
+PHONE_PAGE = r"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Phone alerts · SkyHarbor</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<style>
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;background:#14181d;color:#e8ecf0;font:16px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+main{max-width:460px;margin:0 auto;padding:20px 16px 32px;display:flex;flex-direction:column;gap:12px}
+.top{font-weight:700;color:#a3afbb}
+h1{margin:0;font-size:26px;line-height:1.15}
+section{background:#1f252c;border-radius:14px;padding:16px;display:flex;flex-direction:column;gap:10px}
+h2{margin:0;font-size:18px;display:flex;align-items:center;gap:10px}
+h2 span{flex:none;width:30px;height:30px;border-radius:50%;background:#2c343d;display:flex;align-items:center;justify-content:center}
+.dim{font-size:15px;color:#a3afbb}.dim b{color:#e8ecf0}
+.btn{display:flex;align-items:center;justify-content:center;width:100%;min-height:48px;border-radius:10px;border:0;background:#2fc4a8;color:#06210f;font:700 16px system-ui,-apple-system,sans-serif;text-decoration:none;cursor:pointer}
+.btn:disabled{opacity:.5}
+.btn:focus-visible,input:focus-visible,a:focus-visible{outline:3px solid #7cc4ff;outline-offset:2px}
+input{width:100%;min-height:48px;border-radius:8px;border:1px solid #3a4654;background:#14181d;color:#e8ecf0;padding:0 12px;text-align:center;font:16px ui-monospace,Consolas,monospace}
+#code{font-size:22px;letter-spacing:4px;text-transform:uppercase}
+.link{background:none;border:0;padding:8px 0;color:#7cc4ff;font:15px system-ui,-apple-system,sans-serif;text-decoration:underline;cursor:pointer;align-self:flex-start}
+.good{color:#4cce78}.bad{color:#ff8a80}
+</style></head><body><main>
+<div class="top">SkyHarbor</div>
+<h1>Get alerts on this phone</h1>
+<form id="ask" hidden><section>
+<label for="code">Enter the code from the Pi's screen</label>
+<input id="code" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="8" aria-describedby="askmsg">
+<button class="btn">Continue</button>
+<div id="askmsg" class="bad" role="status"></div></section></form>
+<div id="steps" hidden style="display:flex;flex-direction:column;gap:12px">
+<section><h2><span>1</span>Get the ntfy app</h2><div class="dim">It's free, and you don't need an account.</div><a class="btn" id="store" rel="noopener"></a></section>
+<section id="android"><h2><span>2</span>Add your alerts</h2><div class="dim">This opens ntfy and adds SkyHarbor for you.</div><a class="btn" id="add">Add SkyHarbor to ntfy</a></section>
+<section id="iphone"><h2><span>2</span>Add your alerts</h2><div class="dim">Copy this, then in ntfy tap <b>+</b>, paste it as the topic name, and tap Subscribe.</div>
+<input id="topic" readonly aria-label="Topic name"><button type="button" class="btn" id="copy">Copy the topic</button></section>
+<div class="dim" id="server" hidden></div>
+<section><h2><span>3</span>Try it</h2><div class="dim">You should get a message within a few seconds.</div><button type="button" class="btn" id="test">Send test alert</button><div id="testmsg" role="status"></div></section>
+<button type="button" class="link" id="other"></button>
+<div class="dim">Keep the topic private. Anyone who has it can read your alerts.</div>
+</div></main>
+<script>
+const $ = id => document.getElementById(id), sleep = ms => new Promise(ok => setTimeout(ok, ms));
+let code = new URLSearchParams(location.search).get('code') || '', info = null, android = !/iPhone|iPad|iPod|Macintosh/.test(navigator.userAgent);
+history.replaceState(null, '', '/phone');              // keep the code out of the address bar and its history
+async function post(action){
+ try{ const r = await fetch('/phone', {method:'POST', headers:{'Content-Type':'application/json','X-SkyHarbor':'restart'}, body:JSON.stringify({code, action})}); return await r.json(); }
+ catch(e){ return {ok:false, message:"Can't reach the Pi. Is this phone on your home Wi-Fi?"}; }
+}
+function show(){
+ $('store').textContent = android ? 'Open Google Play' : 'Open the App Store';
+ $('store').href = android ? 'https://play.google.com/store/apps/details?id=io.heckel.ntfy' : 'https://apps.apple.com/us/app/ntfy/id1625396347';
+ $('android').hidden = !android; $('iphone').hidden = android;
+ $('other').textContent = android ? 'Using an iPhone, or that button does nothing?' : 'Using an Android phone?';
+ const u = new URL(info.server), own = u.host !== 'ntfy.sh';
+ $('add').href = 'ntfy://' + u.host + '/' + encodeURIComponent(info.topic) + '?display=SkyHarbor' + (u.protocol === 'http:' ? '&secure=false' : '');
+ $('topic').value = info.topic;
+ $('server').hidden = !own && !info.sign_in;
+ $('server').textContent = (own ? 'Your alerts use their own ntfy server. In ntfy, choose to use another server and enter ' + info.server + '. ' : '') + (info.sign_in ? 'It may ask you to sign in.' : '');
+}
+async function open(){
+ const r = await post('open');
+ $('ask').hidden = r.ok; $('steps').hidden = !r.ok; $('steps').style.display = r.ok ? 'flex' : 'none';
+ if(r.ok){ info = r; show(); } else { $('askmsg').textContent = r.message; $('code').focus(); }
+}
+$('ask').onsubmit = e => { e.preventDefault(); code = $('code').value.trim(); if(!code){ $('askmsg').textContent = 'Enter the code first.'; return; } open(); };
+$('other').onclick = () => { android = !android; show(); };
+$('copy').onclick = async () => {
+ let ok = false;
+ try{ await navigator.clipboard.writeText(info.topic); ok = true; }        // needs https, which a Pi at home doesn't have
+ catch(e){ $('topic').focus(); $('topic').setSelectionRange(0, 99); try{ ok = document.execCommand('copy'); }catch(e2){} }
+ $('copy').textContent = ok ? 'Copied' : 'Press and hold the topic to copy it';
+};
+$('test').onclick = async () => {
+ const b = $('test'), m = $('testmsg'); b.disabled = true; m.className = ''; m.textContent = 'Sending...';
+ let r = await post('test'), bad = r.ok ? '' : r.message;
+ if(r.ok){
+  for(let i = 0; i < 45; i++){ await sleep(1000); r = await post('result'); if(!r.ok || !r.busy) break; }
+  bad = !r.ok ? r.message : r.busy ? 'No answer from the Pi yet.' : r.last && r.last.ok ? '' : "It wasn't sent: " + (r.last ? r.last.why : 'no reason given') + '.';
+ }
+ m.className = bad ? 'bad' : 'good';
+ m.textContent = bad || "Sent. If it doesn't arrive, check step 2 and that ntfy is allowed to show notifications.";
+ b.disabled = false; b.textContent = 'Send it again';
+};
+if(code) open(); else { $('ask').hidden = false; $('steps').style.display = 'none'; }
+</script></body></html>"""
+
+
 # Other programs' pages (SkyAware, Flightradar24, AIS-catcher) shown inside SkyHarbor,
 # under the same header bar. Their own files are never changed.
 FRAME_PAGE = r"""<!DOCTYPE html>
@@ -5245,6 +5700,12 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path.split("?")[0] == "/ports.json":
             body = json.dumps(ports_data()).encode()
             ctype = "application/json"
+        elif self.path.split("?")[0] == "/alerts.json":
+            body = json.dumps(alerts_data()).encode()
+            ctype = "application/json"
+        elif self.path.split("?")[0] in ("/phone", "/phone/"):
+            body = PHONE_PAGE.encode()
+            ctype = "text/html; charset=utf-8"
         elif self.path.split("?")[0] == "/watchdog.json":
             body = json.dumps(watchdog_info()).encode()
             ctype = "application/json"
@@ -5296,7 +5757,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.refused():
             return
         route = self.path.split("?")[0]
-        if route not in ("/restart", "/update", "/radio", "/drones", "/ports"):
+        if route not in ("/restart", "/update", "/radio", "/drones", "/ports", "/alerts", "/phone"):
             self.send_error(404)
             return
         # Only SkyHarbor's own page can ask: other sites can't send this header without the
@@ -5305,6 +5766,14 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get("X-SkyHarbor") != "restart" or (
                 origin and origin.split("://", 1)[-1] != self.headers.get("Host", "")):
             code, msg = 403, "Not allowed"
+        elif route == "/phone":
+            try:
+                req = json.loads(self.rfile.read(min(int(self.headers.get("Content-Length") or 0), 1000)) or b"{}")
+            except ValueError:
+                req = {}
+            code, reply = phone_request(req if isinstance(req, dict) else {})
+            self.reply(json.dumps(dict(reply, ok=code == 200)).encode(), "application/json", code=code)
+            return
         else:
             try:
                 n = int(self.headers.get("Content-Length") or 0)
@@ -5313,7 +5782,9 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError
             except ValueError:
                 req = {}
-            if route == "/restart":
+            if route == "/alerts":
+                code, msg = request_test()
+            elif route == "/restart":
                 code, msg = request_restart(req.get("service"))
             elif route == "/ports":
                 if isinstance(req.get("power"), str):
@@ -5419,6 +5890,12 @@ if __name__ == "__main__":
         sys.exit(0)
     if "--setup-aprs" in sys.argv:
         setup_aprs()
+        sys.exit(0)
+    if "--add-phone" in sys.argv:
+        try:
+            add_phone()
+        except KeyboardInterrupt:
+            print()
         sys.exit(0)
     if "--setup-drones" in sys.argv:
         setup_drones()

@@ -17,7 +17,7 @@
 # =============================================================================
 set -u
 
-SKYHARBOR_VERSION=2.12.3
+SKYHARBOR_VERSION=2.13.0
 
 LOG=/var/log/pi-sdr-feeder.log
 STATE=/etc/pi-sdr-feeder.conf
@@ -232,11 +232,15 @@ if [ "$DO_AIS" = y ]; then
 fi
 [ "$DO_ADSB" = y ] || [ "$DO_AIS" = y ] || die "Nothing selected."
 echo
-echo "  Phone alerts (optional): SkyHarbor's watchdog can tell your phone when a radio drops."
-echo "  Install the free ntfy app, subscribe to a topic name nobody could guess"
-echo "  (e.g. skyharbor-yourcall-x7k2q9), and enter it here. Leave blank for no alerts."
-ask NTFY_TOPIC "ntfy topic (optional)" "${NTFY_TOPIC:-}"
+echo "  Phone alerts (optional): SkyHarbor can tell your phone when a radio drops off,"
+echo "  stops or goes silent. It shows a QR code for your phone at the end."
+# A topic from an earlier install stays. SkyHarbor picks one if there isn't any.
 NTFY_TOPIC="${NTFY_TOPIC//[^A-Za-z0-9_-]/}"
+if grep -qs '^NTFY_TOPIC=.' /etc/skyharbor-watchdog.conf; then
+  yesno "Phone alerts are already set up. Add another phone?" n && DO_PHONE=y || DO_PHONE=n
+else
+  yesno "Set up phone alerts?" y && DO_PHONE=y || DO_PHONE=n
+fi
 
 save_answers
 ok "Answers saved (re-running the installer will offer them as defaults)."
@@ -439,9 +443,9 @@ fi
 # The same setup turns on the watchdog: once a minute it checks every radio, power-cycles
 # USB if one drops off, restarts stopped decoders, and logs it all.
 python3 /opt/sdr-status/sdr_status.py --setup >/dev/null || warn "Restart buttons and watchdog could not be set up."
-if [ -f /etc/skyharbor-watchdog.conf ]; then
-  sed -i "s/^NTFY_TOPIC=.*/NTFY_TOPIC=${NTFY_TOPIC:-}/" /etc/skyharbor-watchdog.conf
-  [ -n "${NTFY_TOPIC:-}" ] && ok "Watchdog phone alerts go to ntfy topic $NTFY_TOPIC."
+# Only fill in a topic, never replace or clear one: that would turn alerts off.
+if [ -n "${NTFY_TOPIC:-}" ] && grep -qs '^NTFY_TOPIC=$' /etc/skyharbor-watchdog.conf; then
+  sed -i "s/^NTFY_TOPIC=$/NTFY_TOPIC=$NTFY_TOPIC/" /etc/skyharbor-watchdog.conf
 fi
 systemctl daemon-reload
 systemctl enable sdr-status >/dev/null 2>&1; systemctl restart sdr-status
@@ -501,10 +505,16 @@ echo
 echo "WATCHDOG"
 echo "  Checks the radios every minute and power-cycles USB if one drops."
 echo "  Events: Status page, Watchdog section, and /var/log/skyharbor-watchdog.log"
-echo "  Settings (phone alerts etc.): /etc/skyharbor-watchdog.conf"
+echo "  Settings: /etc/skyharbor-watchdog.conf"
+echo "  Phone alerts, or another phone: sudo python3 /opt/sdr-status/sdr_status.py --add-phone"
 echo
 echo "Keep this file. It is saved at $SUMMARY"
 } | tee "$SUMMARY"
+if [ "$DO_PHONE" = y ]; then
+  echo
+  say "Phone alerts"
+  python3 /opt/sdr-status/sdr_status.py --add-phone || warn "Phone alerts could not be set up. Try again later with:  sudo python3 /opt/sdr-status/sdr_status.py --add-phone"
+fi
 echo
 say "Step 7 of 7: reboot"
 echo "  After the reboot, open http://$IP/ for the SkyHarbor map. The radio buttons in its"
