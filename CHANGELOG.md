@@ -2,6 +2,14 @@
 
 All notable changes to Pi SkyHarbor Feeder (formerly pi-sdr-feeder). Newest first.
 
+## 2.14.0 — 2026-12-24
+
+- **Name your site.** Type a name such as Home, Work or the site's own name under **Alerts** on the Status page. Phone alerts then start with "Home Sky Harbor:" instead of the Pi's computer name.
+- **The name is at the top of every page** and in the browser tab, so two Pis are easy to tell apart. A phone you set up afterward lists its alerts under that name (Android; on an iPhone, ntfy names them itself).
+- **Without a name, alerts start with "Sky Harbor:"** and no longer include the Pi's computer name. If you have more than one Pi, give each a name.
+- The station name that your feeder networks use doesn't change. Alerts pass through ntfy's server, so don't use a street address.
+- Tested with a pretend ntfy server and the pages in Chrome, not on a real Pi or phone.
+
 ## 2.13.1 — 2026-12-24
 
 - **The mouse wheel zooms the map one level per notch.** One notch used to jump 2 levels, and 3 or 4 on some mice. Turning the wheel further still keeps zooming.

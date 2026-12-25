@@ -1287,6 +1287,40 @@ class PhoneAlerts(unittest.TestCase):
         self.assertIn("Test", self.got[0][1])
         self.assertEqual((s.last_alert()["ok"], s.last_alert()["test"]), (True, True))
 
+    def settings(self, page=None, own=None):
+        for name, data in (("PAGE_SETTINGS", page), ("SETTINGS_FILE", own)):
+            p = mock.patch.object(s, name, self.path(name + ".json"))
+            p.start()
+            self.addCleanup(p.stop)
+            if data is not None:
+                with open(self.path(name + ".json"), "w") as f:
+                    json.dump(data, f)
+
+    def test_the_sites_name_is_in_the_alert(self):
+        # The watchdog runs as root and has other settings of its own, so it must read the page's.
+        for site, title in (("Home", "Home Sky Harbor: Test"), ("", "Sky Harbor: Test"), (None, "Sky Harbor: Test"),
+                            ("Gold Mountain", "Gold Mountain Sky Harbor: Test"), ("Home Sky Harbor", "Home Sky Harbor: Test"),
+                            ("SkyHarbor", "Sky Harbor: Test"), ("Home\r\nPriority: max", "Home Priority: max Sky Harbor: Test")):
+            with self.subTest(site=site):
+                self.settings(page={"site": site}, own={"site": "wrong"})
+                s.send_test_alert()
+                self.assertEqual((self.got[-1][1], s.last_alert()["ok"]), (title, True))
+        self.settings(page={"site": "Caf\u00e9 \U0001f3e0 \u5c71"})
+        s.send_test_alert()
+        self.assertEqual(self.got[-1][1].encode("latin-1").decode(), "Caf\u00e9 \U0001f3e0 \u5c71 Sky Harbor: Test")
+
+    def test_saving_the_sites_name(self):
+        self.settings(own={"auto_update": True})
+        self.assertEqual((s.page_name(), s.full_name()), ("SkyHarbor", "Sky Harbor"))
+        self.assertEqual(s.save_site("  My   site sky harbor ")[0], 200)
+        self.assertEqual((s.page_name(), s.load_settings()), ("My site Sky Harbor", {"auto_update": True, "site": "My site"}))
+        self.assertEqual((s.save_site("x" * 99)[0], len(s.site_name())), (200, s.SITE_MAX))
+        self.assertEqual(s.save_site(["x"])[0], 400)
+        s.save_site("Home")
+        self.assertEqual(s.phone_request({"code": s.start_phone_setup()})[1]["name"], "Home Sky Harbor")
+        s.save_site("")
+        self.assertEqual(s.page_name(), "SkyHarbor")
+
     def test_why_an_alert_was_not_sent(self):
         self.answer = 429
         s.send_test_alert()
