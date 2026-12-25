@@ -343,6 +343,42 @@ class Pages(unittest.TestCase):
         self.assertIn("--add-phone", box.inner_text())
         self.assertEqual(self.page.locator("#testalert").count(), 0)
 
+    def test_site_name(self):
+        saved = {"site": ""}
+        base = {"on": True, "running": True, "last": None, "can_test": True, "busy": False, "radios": []}
+
+        def save(name):
+            if name == "no":
+                return 503, "Couldn't save the name"
+            saved["site"] = s.clean_site(name)
+            return 200, "Saved"
+        self.patch(alerts_data=lambda: dict(base, site=saved["site"], page_name=s.page_name()), site_name=lambda: saved["site"], save_site=save)
+        self.open("/status")
+        says, button = self.page.locator("#sitemsg"), self.page.locator("#site button")
+        self.page.wait_for_selector('text=Alerts start with "Sky Harbor:"')
+        self.assertEqual((self.page.title(), button.is_disabled()), ("SkyHarbor status", True))
+        self.page.fill("#sitename", "Home")
+        self.assertEqual(says.inner_text(), 'Alerts will start with "Home Sky Harbor:"')
+        self.page.evaluate("tickAlerts()")                       # a refresh doesn't undo what's being typed
+        self.page.wait_for_timeout(300)
+        self.assertEqual(self.page.input_value("#sitename"), "Home")
+        self.page.press("#sitename", "Enter")
+        self.page.wait_for_selector('text=Alerts start with "Home Sky Harbor:"')
+        self.assertEqual((self.page.inner_text("#brand"), self.page.title(), button.is_disabled()), ("Home Sky Harbor", "Home Sky Harbor status", True))
+        if os.environ.get("SHOTS"):
+            for width in (1100, 390):
+                self.page.set_viewport_size({"width": width, "height": 844})
+                self.page.locator("#site").scroll_into_view_if_needed()
+                self.page.screenshot(path=os.path.join(os.environ["SHOTS"], "site-%d.png" % width))
+                self.assertLessEqual(self.page.evaluate("document.documentElement.scrollWidth"), width)
+        self.page.fill("#sitename", "no")
+        self.page.click("#site button")
+        self.page.wait_for_selector("text=Couldn't save the name")
+        self.assertEqual(self.page.input_value("#sitename"), "no")
+        saved["site"] = "<b>__VERSION__"
+        self.open("/")
+        self.assertEqual((self.page.inner_text("#brand"), self.page.title()), ("<b>__VERSION__ Sky Harbor", "<b>__VERSION__ Sky Harbor map"))
+
     def phone(self, agent, path):
         page = self.browser.new_page(viewport={"width": 390, "height": 844}, user_agent=agent)
         self.addCleanup(page.close)
@@ -357,12 +393,12 @@ class Pages(unittest.TestCase):
             asked.append((req.get("code"), req.get("action")))
             if req.get("code") != "AB2CD3":
                 return 403, {"message": "That code isn't right. Check it on the Pi's screen."}
-            return 200, {"open": {"server": "https://ntfy.sh", "topic": "skyharbor-x", "sign_in": False}, "test": {"message": ""},
+            return 200, {"open": {"server": "https://ntfy.sh", "topic": "skyharbor-x", "sign_in": False, "name": "Home Sky Harbor"}, "test": {"message": ""},
                          "result": {"busy": False, "last": {"ok": True, "why": ""}}}[req["action"]]
         self.patch(phone_request=answer)
         android = self.phone("Mozilla/5.0 (Linux; Android 15) Chrome/140 Mobile", "/phone?code=AB2CD3")
         android.wait_for_selector("text=Add SkyHarbor to ntfy")
-        self.assertEqual(android.get_attribute("#add", "href"), "ntfy://ntfy.sh/skyharbor-x?display=SkyHarbor")
+        self.assertEqual(android.get_attribute("#add", "href"), "ntfy://ntfy.sh/skyharbor-x?display=Home%20Sky%20Harbor")
         self.assertIn("play.google.com", android.get_attribute("#store", "href"))
         self.assertNotIn("AB2CD3", android.url)
         android.click("#test")

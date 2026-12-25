@@ -41,7 +41,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = 8095
-VERSION = "2.13.1"
+VERSION = "2.14.0"
 
 # One entry per dongle, matched by the serial number written to its EEPROM.
 # The installer writes /opt/sdr-status/dongles.json; these are the defaults.
@@ -1336,7 +1336,7 @@ def bar(cur, view_title=None):
         extra = ' cur" aria-current="page' if cur == key else ''
         return '<a class="nav%s" href="%s">%s</a>' % (extra, href, label)
     pages = (html.escape(view_title) if view_title else "Pages") + " &#9662;"
-    return ('<header class="bar"><a class="brand" href="/"><img src="/favicon.svg" alt="">SkyHarbor '
+    return ('<header class="bar"><a class="brand" href="/"><img src="/favicon.svg" alt=""><span id="brand">__SITE__</span> '
             '<span class="ver">%s</span></a><a class="updb" id="updb" href="/status#updates" hidden>Update</a>'
             '<nav class="navs" aria-label="SkyHarbor">' % VERSION
             + link("/", "Map", "map") + link("/status", "Status", "status")
@@ -1351,7 +1351,7 @@ def page(template, cur, view_title=None, **extra):
            .replace("__BAR_JS__", BAR_JS).replace("__VERSION__", VERSION))
     for k, v in extra.items():
         out = out.replace(k, v)
-    return out
+    return out.replace("__SITE__", html.escape(page_name()))       # last, so nothing in the name gets replaced
 
 
 # ---------------------------------------------------------------- restart ------
@@ -1625,7 +1625,7 @@ def wd_alert(c, title, text, urgent=False, test=False):
     if not topic:
         return
     url = c.get("NTFY_SERVER", "https://ntfy.sh").rstrip("/") + "/" + urllib.parse.quote(topic)
-    headers = {"Title": "SkyHarbor %s: %s" % (socket.gethostname(), title),
+    headers = {"Title": ("%s: %s" % (full_name(), title)).encode(),       # bytes, so any letters work
                "Priority": "high" if urgent else "default",
                "Tags": "warning" if urgent else "white_check_mark",
                "User-Agent": USER_AGENT}
@@ -1724,7 +1724,7 @@ def alerts_data():
         radios.append({"name": "Drones", "quiet": 0, "state": state, "text": text, "kind": "drones", "at": told.get("at") if state == "bad" else None})
     fresh = time.time() - w.get("last_run", 0) < 180
     return {"on": bool(w.get("alerts")), "running": bool(fresh and w.get("enabled")), "last": last_alert(), "radios": radios,
-            "can_test": bool(w.get("alerts")) and restart_ready(), "busy": test_busy()}
+            "can_test": bool(w.get("alerts")) and restart_ready(), "busy": test_busy(), "site": site_name(), "page_name": page_name()}
 
 
 # ---------------------------------------------------------------- phone setup --
@@ -1901,7 +1901,7 @@ def phone_request(req):
     if req.get("action") == "result":
         last = last_alert()
         return 200, {"busy": test_busy(), "last": last if last and last.get("test") else None}
-    return 200, {"server": data["server"], "topic": data["topic"], "sign_in": data["sign_in"]}
+    return 200, {"server": data["server"], "topic": data["topic"], "sign_in": data["sign_in"], "name": page_name()}
 
 
 # ---------------------------------------------------------------- USB ports ----
@@ -3473,7 +3473,7 @@ WantedBy=multi-user.target
 # /run/sdr-status/restart: where the restart and update buttons leave their requests
 RuntimeDirectory=sdr-status
 RuntimeDirectoryMode=0755
-# /var/lib/sdr-status: SkyHarbor's settings (automatic updates on or off)
+# /var/lib/sdr-status: SkyHarbor's settings (automatic updates, the site's name)
 StateDirectory=sdr-status
 """,
     # Watchdog: checks the radios once a minute (see watchdog() above).
@@ -3610,6 +3610,48 @@ def save_settings(data):
     with open(tmp, "w") as f:
         json.dump(data, f)
     os.replace(tmp, SETTINGS_FILE)
+
+
+# The site's name, such as Home, Work or a hilltop, goes in front of "Sky Harbor" in phone alerts and at the
+# top of each page. The page saves it. The watchdog runs as root, without the page's STATE_DIRECTORY, so it
+# has to be told where the page's settings are.
+PAGE_SETTINGS = "/var/lib/sdr-status/settings.json"
+SITE_MAX = 30
+
+
+def clean_site(text):
+    """A name that's safe in a title: one line, not too long, and without a "Sky Harbor" of its own."""
+    text = " ".join("".join(c if c.isprintable() else " " for c in str(text or "")).split())
+    return re.sub(r"(^|\s)sky\s?harbor$", "", text, flags=re.I)[:SITE_MAX].strip()
+
+
+def site_name():
+    for path in (PAGE_SETTINGS, SETTINGS_FILE):
+        saved = _load_json(path)
+        if isinstance(saved, dict):
+            return clean_site(saved.get("site"))
+    return ""
+
+
+def full_name():
+    return (site_name() + " Sky Harbor").strip()
+
+
+def page_name():
+    return full_name() if site_name() else "SkyHarbor"
+
+
+def save_site(name):
+    """Returns (http status, message)."""
+    if not isinstance(name, str):
+        return 400, "Unknown request"
+    try:
+        settings = load_settings()
+        settings["site"] = clean_site(name)
+        save_settings(settings)
+    except OSError:
+        return 503, "Couldn't save the name"
+    return 200, "Saved"
 
 
 def _fetch_head(url, limit):
@@ -4462,7 +4504,7 @@ def home_data():
 STATUS_PAGE = r"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>SkyHarbor status</title>
+<title>__SITE__ status</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <style>
 :root{--bg:#14181d;--card:#1f252c;--txt:#e8ecf0;--dim:#93a0ad;--link:#7cc4ff;
@@ -4540,7 +4582,11 @@ font:600 14px system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;cursor:pointe
 #alerts .item{align-items:baseline}
 #alerts .item:first-child{align-items:center}
 #alerts .t{font-size:17px}
-#alerts .rs{min-height:44px}
+#alerts .rs,#site .rs{min-height:44px}
+#site{margin-top:10px}#site label{font-weight:700}#site .item{align-items:center}
+#site input{flex:1 1 180px;min-width:0;min-height:44px;border-radius:8px;border:1px solid #3a4654;background:#14181d;color:var(--txt);padding:0 12px;font:16px system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+#site input:focus-visible,#site button:focus-visible{outline:3px solid var(--link);outline-offset:2px}
+#site .sub{flex-basis:100%}
 .grid{padding:0 12px;display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(260px,1fr))}
 a.tile{display:block;background:var(--card);border-radius:12px;padding:14px 16px;color:var(--txt);
 text-decoration:none;border:2px solid transparent}
@@ -4588,6 +4634,9 @@ __BAR__
 <div class="list" id="wd"></div>
 <h2 id="alertsh">Alerts</h2>
 <div class="list" id="alerts"></div>
+<form class="list" id="site"><div class="item"><label for="sitename">Site name</label>
+<input id="sitename" maxlength="30" autocomplete="off" placeholder="Home, Work or the site's name" aria-describedby="sitemsg">
+<button class="rs" disabled>Save</button><div class="sub" id="sitemsg" role="status"></div></div></form>
 <p class="help">You get one alert when something goes wrong, and another when it's working again. Data Off and Pi USB power don't send alerts, because someone did those on purpose.</p>
 <h2 id="pagesh">Pages on this Pi</h2>
 <div id="pages"></div>
@@ -4952,7 +5001,32 @@ function renderAlerts(){
   + (a.on ? a.radios.map(r => `<div class="item"><div class="who">${esc(r.name)}</div><div class="grow">Drops off USB · ${r.kind === 'drones' ? 'stops sending' : 'program stops' + (r.quiet ? ' · silent for ' + span(r.quiet) : '')}
     <div class="sub" style="color:${color[r.state]}">${esc(r.text)}${r.at ? ', alert sent ' + esc(when(r.at)) : ''}</div></div></div>`).join('') : '');
 }
-async function tickAlerts(){ try{ A = await (await fetch('/alerts.json', {cache:'no-store'})).json(); renderAlerts(); }catch(e){} }
+async function tickAlerts(){ try{ A = await (await fetch('/alerts.json', {cache:'no-store'})).json(); renderAlerts(); renderSite(); }catch(e){} }
+const siteBox = document.getElementById('sitename'), siteBtn = document.querySelector('#site button'), siteSays = document.getElementById('sitemsg');
+let siteWas = null, siteBusy = false, siteErr = '';
+function renderSite(){
+ if(A && A.site !== undefined && !siteBusy){                     // don't touch what someone is typing
+  if(siteWas === null || siteBox.value === siteWas) siteBox.value = A.site;
+  siteWas = A.site;
+  const b = document.getElementById('brand');
+  if(b.textContent !== A.page_name){ b.textContent = A.page_name; document.title = A.page_name + ' status'; }
+ }
+ const typed = siteBox.value.trim().replace(/\s+/g, ' ').replace(/(^|\s)sky\s?harbor$/i, '').trim();
+ siteBtn.disabled = siteBusy || siteWas === null || siteBox.value === siteWas;
+ siteBtn.textContent = siteBusy ? 'Saving...' : 'Save';
+ siteSays.style.color = siteErr ? '#ff8a80' : '';
+ siteSays.textContent = siteErr || `Alerts ${siteBox.value === siteWas ? 'start' : 'will start'} with "${(typed + ' Sky Harbor').trim()}:"`;
+}
+siteBox.addEventListener('input', () => { siteErr = ''; renderSite(); });
+document.getElementById('site').addEventListener('submit', async e => {
+ e.preventDefault(); if(siteBtn.disabled) return;
+ siteBusy = true; siteErr = ''; renderSite();
+ try{
+  const r = await fetch('/alerts', {method:'POST', headers:{'Content-Type':'application/json','X-SkyHarbor':'restart'}, body:JSON.stringify({action:'name', name:siteBox.value})}), j = await r.json();
+  if(r.ok) siteWas = null; else siteErr = j.message;
+ }catch(err){ siteErr = 'Could not reach the Pi'; }
+ siteBusy = false; await tickAlerts(); renderSite();
+});
 document.addEventListener('click', async e => {
  if(!e.target.closest('#testalert') || testing) return;
  testing = true; testMsg = ''; renderAlerts();
@@ -4974,7 +5048,7 @@ tick(); setInterval(tick,2000); setInterval(contact,1000); document.addEventList
 MAP_PAGE = r"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>SkyHarbor map</title>
+<title>__SITE__ map</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <link rel="stylesheet" href="lib/leaflet.css">
 <link rel="stylesheet" href="lib/mapdraw.css?v=__VERSION__">
@@ -5308,7 +5382,7 @@ __BAR_JS__
 RADIOS_PAGE = r"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>SkyHarbor radio setup</title>
+<title>__SITE__ radio setup</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <style>
 :root{--bg:#14181d;--card:#1f252c;--txt:#e8ecf0;--dim:#93a0ad;--link:#7cc4ff;--green:#2fb35a;--amber:#e0a020;--red:#d9443a;--teal:#2fc4a8}
@@ -5533,7 +5607,7 @@ function show(){
  $('android').hidden = !android; $('iphone').hidden = android;
  $('other').textContent = android ? 'Using an iPhone, or that button does nothing?' : 'Using an Android phone?';
  const u = new URL(info.server), own = u.host !== 'ntfy.sh';
- $('add').href = 'ntfy://' + u.host + '/' + encodeURIComponent(info.topic) + '?display=SkyHarbor' + (u.protocol === 'http:' ? '&secure=false' : '');
+ $('add').href = 'ntfy://' + u.host + '/' + encodeURIComponent(info.topic) + '?display=' + encodeURIComponent(info.name || 'SkyHarbor') + (u.protocol === 'http:' ? '&secure=false' : '');
  $('topic').value = info.topic;
  $('server').hidden = !own && !info.sign_in;
  $('server').textContent = (own ? 'Your alerts use their own ntfy server. In ntfy, choose to use another server and enter ' + info.server + '. ' : '') + (info.sign_in ? 'It may ask you to sign in.' : '');
@@ -5571,7 +5645,7 @@ if(code) open(); else { $('ask').hidden = false; $('steps').style.display = 'non
 FRAME_PAGE = r"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>__TITLE__ · SkyHarbor</title>
+<title>__TITLE__ · __SITE__</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <style>
 *{box-sizing:border-box}
@@ -5786,7 +5860,7 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 req = {}
             if route == "/alerts":
-                code, msg = request_test()
+                code, msg = save_site(req.get("name")) if req.get("action") == "name" else request_test()
             elif route == "/restart":
                 code, msg = request_restart(req.get("service"))
             elif route == "/ports":
