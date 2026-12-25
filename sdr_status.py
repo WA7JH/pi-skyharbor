@@ -41,7 +41,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = 8095
-VERSION = "2.14.0"
+VERSION = "2.15.0"
 
 # One entry per dongle, matched by the serial number written to its EEPROM.
 # The installer writes /opt/sdr-status/dongles.json; these are the defaults.
@@ -1183,8 +1183,8 @@ def get_lib(name):
 # Like Leaflet they're downloaded once and kept, and only used if they're exactly the files this
 # version expects. Without them the map draws its own simple shapes.
 SYMBOLS = {  # name -> (sha256, content type)
-    "mapdraw.js": ("f344f3a5926b5d111b0aacc8c7ed971f29542c371fc2910324900235e14dd969", "application/javascript"),
-    "mapdraw.css": ("8aaf3f7d3f5715172e00ee7d01aec9803a9ae54fff91ccea4f4d8f7aa443ab94", "text/css"),
+    "mapdraw.js": ("bfa584e886549d503626904b8ec8da104e97a0fcde4fe507f2deb5438535935d", "application/javascript"),
+    "mapdraw.css": ("2af55999b3042634b8881eb3c6d12764c006473d2556c30a0b00accdb0bfb367", "text/css"),
     "aircraft.js": ("473310c9e8ff5d267669bbe272409180b765f2e1376414255304d796ef2bfadd", "application/javascript"),
     "sym0.png": ("b22875a93e0a114b4d4e6da1089349fabfc82cf0ceff78b5f3e2d72ef357847f", "image/png"),
     "sym1.png": ("cbc5d527fb3d063637a89ad06af5d923f6fcc9e616a8801e2be0aeb502d75d12", "image/png"),
@@ -5184,7 +5184,8 @@ function buoyIcon(key, s) {
   const a = s.aid || {}, v = / \[V\]$/;       // AIS-catcher marks a virtual one, which isn't really there, with [V]
   return symIcon(key, {aton:true, mmsi:s.mmsi, label:(s.name || '').replace(v, ''), atype:a.atype, off:!!a.off, virt:!!a.virt || v.test(s.name || '')});
 }
-function aprsIcon(key, p) {
+// Not called aprsIcon: CommsUnit's code has a function of that name, and this one would replace it.
+function stationIcon(key, p) {
   return symIcon(key, {label:p.call, obj:!!p.src && p.src !== p.call, rf:true, symT:(p.symbol || '')[0] || '/', symC:(p.symbol || '')[1] || '.', speed:p.speed, course:p.course, lat:p.lat, lon:p.lon});
 }
 const PLANE = c => `<path d="M12 2 L13.6 9 L21 13 L21 14.6 L13.6 12.6 L13.2 18.4 L15.6 20.2 L15.6 21.6 L12 20.6 L8.4 21.6 L8.4 20.2 L10.8 18.4 L10.4 12.6 L3 14.6 L3 13 L10.4 9 Z" fill="${c}" stroke="#000" stroke-width=".8"/>`;
@@ -5322,7 +5323,7 @@ function render(j) {
     naprs++;
     const moving = p.speed !== null && p.speed >= 2;
     upsert('p' + p.call, layers.aprs, [p.lat, p.lon],
-      SYM ? aprsIcon('p' + p.call, p) : icon(moving ? APRSMOV : APRSFIX, '#ff6fb5', moving ? (p.course || 0) : 0, p.call), aprsPopup(p));
+      SYM ? stationIcon('p' + p.call, p) : icon(moving ? APRSMOV : APRSFIX, '#ff6fb5', moving ? (p.course || 0) : 0, p.call), aprsPopup(p));
   }
   document.getElementById('naprs').textContent = naprs;
   document.getElementById('ldrone').hidden = !j.drones_on;

@@ -160,6 +160,35 @@ class Pages(unittest.TestCase):
                     self.page.wait_for_timeout(900)
                     self.assertEqual(self.page.evaluate("map.getZoom()"), 10 + levels * way)
 
+    def test_aprs_symbols_on_the_map(self):
+        """CommsUnit's drawing code and the page share one scope: neither may replace the other's functions."""
+        folder = os.path.join(os.path.dirname(os.path.abspath(s.__file__)), "symbols")
+        files = {}
+        for n in s.SYMBOLS:
+            with open(os.path.join(folder, n), "rb") as f:
+                files[n] = f.read()
+        js = real_leaflet()
+        self.page.route("**/lib/leaflet.js", lambda r: r.fulfill(body=js, content_type="application/javascript"))
+        self.page.route("**/tiles/**", lambda r: r.abort())
+        station = lambda i, call, symbol: {"call": call, "src": call, "symbol": symbol, "lat": 47.6 + i / 50, "lon": -122.6, "speed": None,
+                                           "course": None, "alt_ft": None, "comment": "", "status": "", "via": None, "age": 5}
+        aprs = [station(i, *x) for i, x in enumerate([("SHELTER", "/z"), ("HOSPITAL", "/h"), ("DIGI", "S#"), ("OVERLAY", "Fz"), ("OTHER", "/~")])]
+        drone = {"id": "D1", "idt": "", "ua": "", "desc": "", "op": "", "status": "airborne", "lat": 47.5, "lon": -122.6, "alt": 100, "hgt": None,
+                 "spd": 5, "trk": 0, "age": 1, "pilot": None}
+        data = dict(MAP, aprs=aprs, aprs_on=True, drones=[drone], drones_on=True)
+        with mock.patch.object(s, "map_data", lambda: data), mock.patch.dict(s._symbols, files):
+            for when, night in (("2026-12-25T20:00:00Z", False), ("2026-12-26T08:00:00Z", True)):
+                self.page.clock.set_fixed_time(when)
+                self.open("/")
+                self.page.wait_for_function("Object.keys(markers).length === 7")       # drones are drawn last, so nothing stopped it
+                html = lambda call: self.page.evaluate("c => markers['p' + c].getElement().innerHTML", call)
+                self.assertIn("#2F6FE0", html("SHELTER"))
+                self.assertIn(">H</text>", html("HOSPITAL"))
+                self.assertEqual("apnight" in html("HOSPITAL"), night)
+                self.assertIn(">S</text>", html("DIGI"))
+                self.assertIn(">F</text>", html("OVERLAY"))
+                self.assertIn("sym0.png", html("OTHER"))                              # no icon of its own: the standard symbol
+
     def test_radio_setup_lists_an_idle_stick(self):
         def job(id, short, port):
             return {"id": id, "title": short, "short": short, "serial": id, "service": "svc-" + id, "configured": bool(port),

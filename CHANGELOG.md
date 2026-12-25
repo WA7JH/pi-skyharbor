@@ -2,6 +2,14 @@
 
 All notable changes to Pi SkyHarbor Feeder (formerly pi-sdr-feeder). Newest first.
 
+## 2.15.0 — 2026-12-25
+
+- **126 new APRS symbols on the map,** drawn by CommsUnit 3.67.0 in the same style as the aircraft and ships: buildings, services, weather, signs and more. Symbols without a new drawing look as before.
+- **Hospitals, houses, schools and other buildings light their windows at night,** and campfires flicker. **Lights and motion** in the map's legend stops the flicker.
+- Overlay letters, such as the F on a shelter, are drawn on the new symbols.
+- The Pi downloads the new drawing code once after the update. Until it has, the map shows simple shapes, then reloads by itself.
+- Tested with pretend APRS stations in Chrome, not on a real Pi or with a real APRS radio.
+
 ## 2.14.0 — 2026-12-24
 
 - **Name your site.** Type a name such as Home, Work or the site's own name under **Alerts** on the Status page. Phone alerts then start with "Home Sky Harbor:" instead of the Pi's computer name.

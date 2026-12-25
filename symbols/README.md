@@ -4,7 +4,7 @@ The SkyHarbor map draws aircraft, ships, buoys, drones and APRS stations with [C
 
 | File | What it is |
 |---|---|
-| `mapdraw.js`, `mapdraw.css` | CommsUnit 3.59.1's own map drawing code, unedited |
+| `mapdraw.js`, `mapdraw.css` | CommsUnit 3.67.0's own map drawing code, unedited |
 | `aircraft.js` | Which symbol each aircraft gets, ported from CommsUnit's `Host.cs` |
 | `sym0.png`, `sym1.png`, `sym2.png` | The aprs.fi APRS symbol set by Heikki Hannikainen, OH7LZB; see `APRS-SYMBOLS-COPYRIGHT.md` |
 

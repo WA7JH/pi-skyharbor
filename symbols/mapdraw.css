@@ -6,6 +6,13 @@
 .aprs.aton .offpos{position:absolute;right:-4px;top:-4px;width:13px;height:13px;border-radius:50%;background:#D91C1C;color:#fff;font:700 10px/13px var(--body);text-align:center}
 .aprs.aton.ll{opacity:.9}
 .sym{display:inline-block;position:relative;vertical-align:middle;flex:none}
+/* 3.67.0: our own APRS symbols: windows light up at night, and the campfire flickers */
+.sym .apw{fill:#F3E6C4}
+.sym.apnight .apw{fill:#FFD66B;filter:drop-shadow(0 0 calc(1.6px*var(--lf,1)) #FFC870)}
+.sym .apfire{transform-box:fill-box;transform-origin:50% 100%}
+.sym .apfire{animation:ac-camp .9s ease-in-out infinite}
+.sym .apglow{animation:ac-campglow .9s ease-in-out infinite}
+@media (prefers-reduced-motion: reduce){.sym .apfire,.sym .apglow{animation:none}}
 .leaflet-div-icon.aprs{background:none;border:0}
 .aprs .lab{position:absolute;left:26px;top:3px;white-space:nowrap;background:rgba(27,38,46,.88);color:#E4ECF0;font:600 11.5px var(--display);padding:1px 6px;border-radius:3px;pointer-events:none}
 .aprs.is .lab{background:rgba(27,38,46,.6);color:#C9D5DB;font-weight:500}
@@ -89,6 +96,8 @@
 .wxlist .st{display:flex;flex-direction:column;gap:2px}
 .wxlist .st .c{font-family:var(--mono);font-weight:600}
 .wxlist .st .p{font-size:12px;font-weight:400;color:var(--muted);max-width:220px;overflow:hidden;text-overflow:ellipsis}
+@keyframes ac-camp{0%,100%{transform:none}25%{transform:scale(.9,1.12) skewX(-4deg)}50%{transform:scale(1.06,.9)}75%{transform:scale(.94,1.08) skewX(5deg)}}
+@keyframes ac-campglow{50%{opacity:.18}}
 @keyframes tw-red{0%,30%{opacity:1}31%,100%{opacity:.06}}
 @keyframes tw-white{0%,8%{opacity:1}9%,100%{opacity:0}}
 @keyframes vf-lb{0%{opacity:1}50%{opacity:0}}

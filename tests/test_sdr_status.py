@@ -1562,6 +1562,17 @@ class Symbols(unittest.TestCase):
             with open(os.path.join(self.ROOT, "symbols", n), "rb") as f:
                 self.assertEqual(hashlib.sha256(f.read()).hexdigest(), sha, n)
 
+    def test_the_map_page_keeps_clear_of_the_drawing_codes_names(self):
+        """They share one scope, so a function in the page would silently replace CommsUnit's of the same name."""
+        names = lambda text: re.findall(r"^(?:async )?(?:function|const|let|var|class)\s+([A-Za-z_$][\w$]*)", text, re.M)
+        drawing = []
+        for n in ("mapdraw.js", "aircraft.js"):
+            with open(os.path.join(self.ROOT, "symbols", n), encoding="utf-8") as f:
+                drawing += names(f.read())
+        self.assertIn("customSym", drawing)
+        self.assertIn("render", names(s.MAP_PAGE))
+        self.assertEqual(set(drawing) & set(names(s.MAP_PAGE) + names(s.BAR_JS)), set())
+
     def test_only_the_expected_file_is_used(self):
         with mock.patch.object(s, "CACHE_DIR", tempfile.mkdtemp()), mock.patch.object(s, "update_src", return_value="x/"):
             with mock.patch.object(s, "_fetch", return_value=b"something else"), self.assertRaises(ValueError):
