@@ -41,7 +41,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = 8095
-VERSION = "2.13.0"
+VERSION = "2.13.1"
 
 # One entry per dongle, matched by the serial number written to its EEPROM.
 # The installer writes /opt/sdr-status/dongles.json; these are the defaults.
@@ -5053,7 +5053,10 @@ const $ = s => CONTROLS[s] || null;
 <script>
 // Without the symbols (not downloaded yet), the map uses the simple shapes below.
 const SYM = (() => { try { return !!MAPDRAW && !!acSymbol; } catch(e) { return false; } })();
-const map = L.map('mapBox', {zoomControl:true, worldCopyJump:true}).setView(__CENTER__);
+// One zoom level for each notch of the mouse wheel. Leaflet adds up how far the wheel says it turned and rounds up, which
+// made one notch 2 to 4 levels. With a level this far off, it always rounds up to 1. It waits 100 ms so that a wheel that
+// scrolls smoothly, sending many small turns for a notch, counts once too.
+const map = L.map('mapBox', {zoomControl:true, worldCopyJump:true, wheelPxPerZoomLevel:10000, wheelDebounceTime:100}).setView(__CENTER__);
 // OpenStreetMap's standard map (no key needed) through the Pi's tile cache,
 // darkened in CSS to match SkyHarbor
 L.tileLayer('tiles/{z}/{x}/{y}.png', {

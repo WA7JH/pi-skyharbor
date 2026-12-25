@@ -1,12 +1,18 @@
 """Tests of the pages in a real browser. Run: python3 -m unittest discover tests
 
 They need Chrome and Playwright (pip install playwright) and are skipped without them, except on
-GitHub, where SKYHARBOR_NEED_BROWSER is set. The radios and the map software are pretend.
+GitHub, where SKYHARBOR_NEED_BROWSER is set. The radios are pretend, and so is the map software,
+except in the mouse wheel test, which downloads the real one.
 """
+import base64
+import hashlib
+import io
 import os
 import sys
+import tarfile
 import threading
 import unittest
+import urllib.request
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -21,6 +27,20 @@ NEEDED = bool(os.environ.get("SKYHARBOR_NEED_BROWSER"))
 # Stands in for Leaflet: every property, call and "new" gives itself back, except an icon.
 LEAFLET = """window.L = new Proxy(function(){}, {get:(t, k) => k === 'divIcon' ? o => ({options:o}) : k === Symbol.toPrimitive ? () => '' : k === Symbol.iterator ? undefined : L,
  apply:() => L, construct:() => L, set:() => true});"""
+# The real one, the same version as in sdr_status.LIBS, and the checksum npm publishes for it.
+LEAFLET_NPM = "https://registry.npmjs.org/leaflet/-/leaflet-1.9.4.tgz"
+LEAFLET_SHA512 = "nxS1ynzJOmOlHp+iL3FyWqK89GtNL8U8rvlMOsQdTTssxZwCXh8N2NB3GDQOL+YR3XnWyZAxwQixURb+FA74PA=="
+
+
+def real_leaflet():
+    with urllib.request.urlopen(LEAFLET_NPM, timeout=30) as r:
+        data = r.read()
+    if base64.b64encode(hashlib.sha512(data).digest()).decode() != LEAFLET_SHA512:
+        raise ValueError("Leaflet's download doesn't match its checksum")
+    with tarfile.open(fileobj=io.BytesIO(data)) as t:
+        return t.extractfile("package/dist/leaflet.js").read().decode()
+
+
 CARD = {"name": "ADS-B", "band": "1090 MHz", "serial": "00001090", "state": "green", "label": "RECEIVING", "service": "dump1090-fa",
         "service_state": "active", "usb_port": "1-1.1", "per_min": 200, "per_10s": 30, "last_age": 0, "port_off": False,
         "data_age": 1, "not_updating": False, "aircraft": 5, "with_pos": 4}
@@ -117,6 +137,28 @@ class Pages(unittest.TestCase):
         self.answering.set()
         self.page.wait_for_function("!document.querySelector('.old, .chips.lost')", timeout=20000)
         self.assertNotIn("ago", self.page.inner_text("#emerg"))
+
+    def test_mouse_wheel_zooms_one_level_per_notch(self):
+        self.assertIn("/1.9.4/", s.LIBS["leaflet.js"][0])
+        try:
+            leaflet = real_leaflet()
+        except OSError:
+            if NEEDED:
+                raise
+            self.skipTest("couldn't download Leaflet")
+        self.page.route("**/lib/leaflet.js", lambda r: r.fulfill(body=leaflet, content_type="application/javascript"))
+        self.page.route("**/tiles/**", lambda r: r.abort())
+        self.open("/")
+        for name, turns, gap, levels in (("one notch", [100], 0, 1), ("a big notch", [300], 0, 1), ("a bigger one", [500], 0, 1),
+                                         ("a smooth notch", [10] * 12, 16, 1), ("three notches", [120] * 3, 600, 3)):
+            for way in (1, -1):
+                with self.subTest(name, way=way):
+                    self.page.evaluate("map.setZoom(10, {animate:false})")
+                    self.page.evaluate("""async ([turns, gap]) => { for (const d of turns) {
+                        mapBox.dispatchEvent(new WheelEvent('wheel', {deltaY:-d, clientX:500, clientY:400, bubbles:true, cancelable:true}));
+                        await new Promise(r => setTimeout(r, gap)); } }""", [[d * way for d in turns], gap])
+                    self.page.wait_for_timeout(900)
+                    self.assertEqual(self.page.evaluate("map.getZoom()"), 10 + levels * way)
 
     def test_radio_setup_lists_an_idle_stick(self):
         def job(id, short, port):

@@ -2,6 +2,11 @@
 
 All notable changes to Pi SkyHarbor Feeder (formerly pi-sdr-feeder). Newest first.
 
+## 2.13.1 — 2026-12-24
+
+- **The mouse wheel zooms the map one level per notch.** One notch used to jump 2 levels, and 3 or 4 on some mice. Turning the wheel further still keeps zooming.
+- Tested in Chrome with the real map software and pretend wheel turns, not with a real mouse.
+
 ## 2.13.0 — 2026-12-24
 
 **Alerts you can see and test**
