@@ -1204,6 +1204,42 @@ class Alerts(unittest.TestCase):
         self.assertEqual(self.check("ais-catcher", 99999999, 9), [])
 
 
+class Esptool(unittest.TestCase):
+    """--setup-drones brings its own esptool, because Bookworm has no package for it."""
+
+    def install(self, fails=(), works=True):
+        """Run install_esptool() on a Pi where commands holding one of the words in fails go wrong."""
+        ran, bad = [], list(fails)
+
+        def run(cmd, **_):
+            ran.append(cmd)
+            if cmd[1:] == ["version"]:
+                done = works and any("esptool==" + s.ESPTOOL_VERSION in c for c in ran)
+                return subprocess.CompletedProcess(cmd, 0 if done else 1, "esptool.py v%s\n%s\n" % ((s.ESPTOOL_VERSION,) * 2), "")
+            word = next((w for w in bad if w in cmd), None)
+            if word:
+                bad.remove(word)
+            return subprocess.CompletedProcess(cmd, int(bool(word)), "", "")
+        with mock.patch.object(s.subprocess, "run", run):
+            s.install_esptool()
+        return ran
+
+    def test_never_asks_for_the_system_package(self):
+        ran = self.install()
+        self.assertFalse([c for c in ran if c[0] == "apt-get" and "esptool" in c])
+        self.assertTrue([c for c in ran if c[0] == s.ESPTOOL_DIR + "/bin/pip"])
+
+    def test_an_old_package_list_is_refreshed(self):
+        self.assertIn(["apt-get", "update"], self.install(["python3-venv"]))
+
+    def test_a_failure_says_what_went_wrong(self):
+        for fails, works, words in ((["--prefer-binary"], True, "Couldn't download esptool"), (["python3-venv"] * 2, True, "Couldn't install python3-venv"),
+                                    ([], False, "doesn't run")):
+            with self.assertRaises(SystemExit) as e:
+                self.install(fails, works)
+            self.assertIn(words, str(e.exception))
+
+
 class ProtectedPorts(unittest.TestCase):
     def test_drive_and_network(self):
         paths = {"/sys/block/sda": "/sys/devices/x/usb2/2-1/2-1:1.0/host0/block/sda",

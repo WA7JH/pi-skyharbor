@@ -2,6 +2,12 @@
 
 All notable changes to Pi SkyHarbor Feeder (formerly pi-sdr-feeder). Newest first.
 
+## 2.12.3 — 2026-12-24
+
+- **Drone setup works on Raspberry Pi OS Bookworm.** `--setup-drones` stopped with "Unable to locate package esptool", because Bookworm doesn't have that program. SkyHarbor now installs its own copy, version 4.8.1, in `/opt/sdr-status/esptool`.
+- If something can't be installed, it says what in plain words.
+- The new install step was run on a PC, not on a Pi. Writing to a real board hasn't been tried yet.
+
 ## 2.12.2 — 2026-12-24
 
 Fixes to the watchdog and phone alerts.
