@@ -58,7 +58,8 @@ class Pages(unittest.TestCase):
             return reply
         for name, new in (("status", when_answering(STATUS)), ("map_data", when_answering(MAP)), ("get_station", lambda: None),
                           ("home_data", lambda: {"pages": [], "feeds": [], "networks": []}), ("ports_data", lambda: {"show": False}),
-                          ("watchdog_info", lambda: {"installed": False})):
+                          ("watchdog_info", lambda: {"installed": False}),
+                          ("alerts_data", lambda: {"on": False, "running": False, "last": None, "radios": [], "can_test": False, "busy": False})):
             p = mock.patch.object(s, name, new)
             p.start()
             self.addCleanup(p.stop)
@@ -266,6 +267,80 @@ class Pages(unittest.TestCase):
         self.page.wait_for_selector("text=USB 2 hub on port 2", timeout=15000)
         self.assertNotEqual(self.page.evaluate(tab), blue)
         self.shot("usb2")
+
+    def patch(self, **new):
+        for name, value in new.items():
+            p = mock.patch.object(s, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_alerts_section(self):
+        a = {"on": True, "running": True, "last": None, "can_test": True, "busy": False, "radios": [
+            {"name": "ADS-B", "quiet": 30, "state": "ok", "text": "OK now", "kind": "radio", "at": None},
+            {"name": "AIS", "quiet": 180, "state": "bad", "text": "Hears nothing", "kind": "radio", "at": 1798150000},
+            {"name": "UAT", "quiet": 1440, "state": "wait", "text": "The silence alert starts once it hears something", "kind": "radio", "at": None},
+            {"name": "Drones", "quiet": 0, "state": "ok", "text": "OK now", "kind": "drones", "at": None}]}
+
+        def test():
+            a["last"] = {"time": 1798150000, "title": "Test", "ok": self.accept, "why": "ntfy refused it (error 403)", "test": True}
+            return 200, "Sending..."
+        self.patch(alerts_data=lambda: a, request_test=test)
+        self.open("/status")
+        box = self.page.locator("#alerts")
+        self.page.wait_for_selector("text=Phone alerts are on")
+        text = box.inner_text()
+        for words in ("No alerts sent yet", "silent for 30 minutes", "silent for 3 hours", "silent for 24 hours", "Hears nothing, alert sent", "Drops off USB \u00b7 stops sending"):
+            self.assertIn(words, text)
+        for self.accept, words in ((True, "ntfy accepted it, so check your phone."), (False, "It wasn't sent: ntfy refused it (error 403).")):
+            self.page.click("#testalert:not(:disabled)")
+            self.page.wait_for_selector("text=" + words)
+            if os.environ.get("SHOTS") and self.accept:
+                box.screenshot(path=os.path.join(os.environ["SHOTS"], "alerts.png"))
+        a.update(on=False, last=None)
+        self.page.wait_for_selector("text=Phone alerts are off", timeout=20000)
+        self.assertIn("--add-phone", box.inner_text())
+        self.assertEqual(self.page.locator("#testalert").count(), 0)
+
+    def phone(self, agent, path):
+        page = self.browser.new_page(viewport={"width": 390, "height": 844}, user_agent=agent)
+        self.addCleanup(page.close)
+        page.on("pageerror", lambda e: self.errors.append(str(e)))
+        page.goto("http://127.0.0.1:%d%s" % (self.server.server_port, path))
+        return page
+
+    def test_phone_setup(self):
+        asked = []
+
+        def answer(req):
+            asked.append((req.get("code"), req.get("action")))
+            if req.get("code") != "AB2CD3":
+                return 403, {"message": "That code isn't right. Check it on the Pi's screen."}
+            return 200, {"open": {"server": "https://ntfy.sh", "topic": "skyharbor-x", "sign_in": False}, "test": {"message": ""},
+                         "result": {"busy": False, "last": {"ok": True, "why": ""}}}[req["action"]]
+        self.patch(phone_request=answer)
+        android = self.phone("Mozilla/5.0 (Linux; Android 15) Chrome/140 Mobile", "/phone?code=AB2CD3")
+        android.wait_for_selector("text=Add SkyHarbor to ntfy")
+        self.assertEqual(android.get_attribute("#add", "href"), "ntfy://ntfy.sh/skyharbor-x?display=SkyHarbor")
+        self.assertIn("play.google.com", android.get_attribute("#store", "href"))
+        self.assertNotIn("AB2CD3", android.url)
+        android.click("#test")
+        android.wait_for_selector("text=Sent. If it doesn't arrive")
+        iphone = self.phone("Mozilla/5.0 (iPhone; CPU iPhone OS 19_0 like Mac OS X) Safari", "/phone")
+        iphone.fill("#code", "wrong1")
+        iphone.click("text=Continue")
+        iphone.wait_for_selector("text=That code isn't right.")
+        iphone.fill("#code", "AB2CD3")
+        iphone.click("text=Continue")
+        iphone.wait_for_selector("text=Copy the topic")
+        self.assertIn("apps.apple.com", iphone.get_attribute("#store", "href"))
+        self.assertEqual((iphone.input_value("#topic"), iphone.is_visible("#add")), ("skyharbor-x", False))
+        iphone.click("#copy")
+        iphone.wait_for_selector("#copy:has-text('Copied')")
+        for name, page in (("android", android), ("iphone", iphone)):
+            self.assertLessEqual(page.evaluate("document.documentElement.scrollWidth"), 390)
+            if os.environ.get("SHOTS"):
+                page.screenshot(path=os.path.join(os.environ["SHOTS"], name + ".png"))
+        self.assertEqual(self.errors, [])
 
     def test_the_cable_goes_to_every_port(self):
         self.open_usb(self.usb())

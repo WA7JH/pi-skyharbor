@@ -1240,6 +1240,172 @@ class Esptool(unittest.TestCase):
             self.assertIn(words, str(e.exception))
 
 
+class PhoneAlerts(unittest.TestCase):
+    """Sending alerts, the test button, and setting up a phone with a code."""
+    CONF = "# my notes\nENABLED=1\nNTFY_SERVER=%s\nNTFY_TOPIC=%s\nNTFY_TOKEN=\n"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir, self.got, self.answer = tmp.name, [], 200
+        test = self
+
+        class Ntfy(s.BaseHTTPRequestHandler):
+            def do_POST(self):
+                test.got.append((self.path, self.headers["Title"], self.rfile.read(int(self.headers["Content-Length"])).decode()))
+                self.send_response(test.answer)
+                self.end_headers()
+
+            def log_message(self, *a):
+                pass
+        server = s.ThreadingHTTPServer(("127.0.0.1", 0), Ntfy)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.server = "http://127.0.0.1:%d" % server.server_port
+        self.conf("secret-topic")
+        for name, new in {"WATCHDOG_CONF": self.path("wd.conf"), "ALERT_FILE": self.path("last.json"), "PHONE_FILE": self.path("phone.json"),
+                          "WATCHDOG_STATUS": self.path("status.json"), "WATCHDOG_DIR": tmp.name, "RESTART_DIR": tmp.name, "restart_ready": lambda: True,
+                          "_alert": {"requested": 0.0}, "_phone": {"code": "", "wrong": 0}}.items():
+            p = mock.patch.object(s, name, new)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def path(self, name):
+        return os.path.join(self.dir, name)
+
+    def conf(self, topic):
+        with open(self.path("wd.conf"), "w") as f:
+            f.write(self.CONF % (self.server, topic))
+
+    def test_test_button(self):
+        self.assertEqual(s.request_test()[0], 200)
+        self.assertTrue(os.path.exists(self.path(s.TEST_REQUEST)) and s.test_busy())
+        self.assertEqual(s.request_test()[0], 429)
+        s.send_test_alert()
+        self.assertEqual((self.got[0][0], s.test_busy()), ("/secret-topic", False))
+        self.assertIn("Test", self.got[0][1])
+        self.assertEqual((s.last_alert()["ok"], s.last_alert()["test"]), (True, True))
+
+    def test_why_an_alert_was_not_sent(self):
+        self.answer = 429
+        s.send_test_alert()
+        self.assertEqual((s.last_alert()["ok"], s.last_alert()["why"]), (False, "ntfy refused it (error 429)"))
+        self.server = "http://127.0.0.1:1"
+        self.conf("secret-topic")
+        s.send_test_alert()
+        self.assertEqual(s.last_alert()["why"], "the Pi couldn't reach ntfy")
+        self.conf("")
+        s.send_test_alert()
+        self.assertEqual(s.last_alert()["why"], "phone alerts aren't set up")
+
+    def test_adding_a_phone_keeps_the_topic(self):
+        code = s.start_phone_setup()
+        self.assertEqual(s.wd_conf()["NTFY_TOPIC"], "secret-topic")
+        status, r = s.phone_request({"code": " %s " % code.lower()})
+        self.assertEqual((status, r["topic"], r["server"]), (200, "secret-topic", self.server))
+        self.assertEqual(os.stat(self.path("phone.json")).st_mode & 0o777, 0o600)
+
+    def test_a_new_topic_is_picked_and_the_other_settings_stay(self):
+        self.conf("")
+        s.start_phone_setup()
+        first = s.wd_conf()["NTFY_TOPIC"]
+        self.assertRegex(first, r"^skyharbor-[a-z0-9]{16}$")
+        with open(self.path("wd.conf")) as f:
+            self.assertEqual(f.read(), self.CONF % (self.server, first))
+        self.assertEqual(os.stat(self.path("wd.conf")).st_mode & 0o777, 0o600)
+        self.conf("")
+        s.start_phone_setup()
+        self.assertNotEqual(s.wd_conf()["NTFY_TOPIC"], first)
+
+    def test_no_code_no_topic(self):
+        self.assertEqual(s.phone_request({"code": ""})[0], 410)                # nobody asked for a code
+        code = s.start_phone_setup()
+        for bad in ("", None, "WRONG2", code[:-1], ["x"], "\u00e9"):
+            for action in ("open", "test", "result"):
+                status, r = s.phone_request({"code": bad, "action": action})
+                self.assertEqual(status, 403)
+                self.assertNotIn("secret-topic", json.dumps(r))
+        self.assertFalse(os.path.exists(self.path(s.TEST_REQUEST)))
+        for _ in range(s.PHONE_TRIES):
+            s.phone_request({"code": "WRONG2"})
+        self.assertEqual(s.phone_request({"code": code})[0], 410)              # too many guesses
+        code = s.start_phone_setup()
+        self.assertEqual(s.phone_request({"code": code})[0], 200)              # a new code starts again
+        now = time.monotonic()
+        with mock.patch.object(s.time, "monotonic", lambda: now + s.PHONE_MINUTES * 60 + 1):
+            self.assertEqual(s.phone_request({"code": code})[0], 410)
+
+    def test_the_status_page_never_gets_the_topic(self):
+        s.start_phone_setup()
+        s.send_test_alert()
+        with open(self.path("status.json"), "w") as f:
+            json.dump({"alerts": True, "enabled": True, "last_run": time.time()}, f)
+        self.assertNotIn("secret-topic", json.dumps([s.alerts_data(), s.watchdog_info(), s.last_alert()]))
+
+    def test_qr_code(self):
+        rows = s.qr_code("http://192.168.1.50:8095/phone?code=AB2CD3")       # compared with other QR programs and read by a scanner
+        self.assertEqual(hashlib.sha256("".join("01"[bool(v)] for r in rows for v in r).encode()).hexdigest(),
+                         "3ab7c70667241ca3adbcaac17206c5f70d9035d7e3e63248ac06c0473dfe0296")
+        lines = [re.sub(r"\x1b\[[0-9;]*m", "", x) for x in s.qr_lines("x")]
+        self.assertEqual((len(lines), {len(x) for x in lines}), (21, {41}))    # fits an 80 x 24 terminal
+        with self.assertRaises(ValueError):
+            s.qr_code("x" * 79)
+
+    def test_what_the_alerts_section_says(self):
+        def card(name, serial, unit, **more):
+            return dict({"name": name, "serial": serial, "service": unit, "port_off": False, "power_off": False, "usb_port": "1-1.1", "last_age": 5}, **more)
+        cards = [card("ok", "1", "dump1090-fa"), card("new", "2", "dump978-fa", last_age=None), card("off", "3", "ais-catcher", port_off=True, usb_port=None),
+                 card("gone", "4", "ais-catcher", usb_port=None), card("quiet", "5", "ais-catcher"), card("crash", "6", "ais-catcher")]
+        with open(self.path("status.json"), "w") as f:
+            json.dump({"alerts": True, "enabled": True, "last_run": time.time(), "missing": ["4"], "heard": ["1", "5"],
+                       "quiet": {"dump1090-fa": 30, "ais-catcher": 180, "dump978-fa": 1440},
+                       "trouble": {"5": {"told": "quiet", "at": 7}, "6": {"told": "stopped", "at": 8}}}, f)
+        with mock.patch.object(s, "status", lambda: {"dongles": cards, "drones": {"state": "green"}}), mock.patch.object(s, "drone_is_off", lambda: False):
+            a = s.alerts_data()
+        self.assertEqual({r["name"]: (r["state"], r["at"]) for r in a["radios"]}, {
+            "ok": ("ok", None), "new": ("wait", None), "off": ("off", None), "gone": ("bad", None), "quiet": ("bad", 7), "crash": ("bad", 8), "Drones": ("ok", None)})
+        self.assertEqual((a["on"], a["running"], a["radios"][0]["quiet"]), (True, True, 30))
+
+
+class DroneAlerts(unittest.TestCase):
+    def check(self, card, times=1, off=False):
+        said = []
+        with mock.patch.object(s, "drone_is_off", lambda: off), mock.patch.object(s, "DRONE_PAUSE", "/nowhere/at-all"):
+            for _ in range(times):
+                s.watch_drone(self.st, card, lambda ev, title, text, urgent: said.append(text), lambda text: said.append("OK"))
+        return said
+
+    def test_drone_receiver(self):
+        good, gone, mute = {"state": "green", "boards": ["1-1.4"]}, {"state": "red", "boards": []}, {"state": "amber", "boards": ["1-1.4"]}
+        self.st = {}
+        self.assertEqual(self.check(mute, 9), [])                              # never set up
+        self.assertEqual(self.check(good, 9), [])                              # hearing nothing is normal
+        self.assertEqual(self.check(gone, 2), [])
+        self.assertEqual(self.check(gone, 5), ["The drone receiver is gone from USB"])
+        self.assertEqual(self.check(good, 3), ["OK"])
+        self.assertEqual(self.check(gone, 9, off=True), [])                    # turned off on purpose
+        self.assertEqual(self.check(mute, 5), ["The drone receiver is plugged in, but isn't sending anything"])
+        self.check(None)                                                       # removed
+        self.assertNotIn("drone", self.st)
+
+
+class InstallerAlerts(unittest.TestCase):
+    """Running the installer again must not turn phone alerts off."""
+
+    def test_topic(self):
+        with open(os.path.join(os.path.dirname(os.path.abspath(s.__file__)), "install.sh")) as f:
+            text = f.read()
+        part = re.search(r"^# Only fill in a topic.*?^fi$", text, re.M | re.S).group(0)
+        for before, answer, after in (("mine", "", "mine"), ("mine", "older", "mine"), ("", "older", "older"), ("", "", "")):
+            with tempfile.NamedTemporaryFile("w+", suffix=".conf") as f:
+                f.write("ENABLED=1\nNTFY_TOPIC=%s\n" % before)
+                f.flush()
+                subprocess.run(["bash", "-euc", part.replace("/etc/skyharbor-watchdog.conf", f.name)], env=dict(os.environ, NTFY_TOPIC=answer), check=True)
+                with open(f.name) as g:
+                    self.assertEqual(g.read(), "ENABLED=1\nNTFY_TOPIC=%s\n" % after)
+
+
 class ProtectedPorts(unittest.TestCase):
     def test_drive_and_network(self):
         paths = {"/sys/block/sda": "/sys/devices/x/usb2/2-1/2-1:1.0/host0/block/sda",
