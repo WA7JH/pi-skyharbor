@@ -38,7 +38,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = 8095
-VERSION = "2.12.2"
+VERSION = "2.12.3"
 
 # One entry per dongle, matched by the serial number written to its EEPROM.
 # The installer writes /opt/sdr-status/dongles.json; these are the defaults.
@@ -406,11 +406,42 @@ def drone_files():
         _get_checked(update_src() + "remoteid.py", DRONE_FILE_SHA, DRONE_FILE)
 
 
+# esptool writes the receiver's program to the board. Raspberry Pi OS Bookworm doesn't have it, so
+# SkyHarbor keeps its own copy, the same version everywhere, apart from the system's Python.
+ESPTOOL_DIR = "/opt/sdr-status/esptool"
+ESPTOOL = ESPTOOL_DIR + "/bin/esptool.py"
+ESPTOOL_VERSION = "4.8.1"
+
+
+def esptool_ok():
+    try:
+        r = subprocess.run([ESPTOOL, "version"], capture_output=True, text=True, timeout=60)
+        return r.returncode == 0 and ESPTOOL_VERSION in r.stdout.split()
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def install_esptool():
+    """As root: put esptool in its own folder. Stops with a plain message if that fails."""
+    if esptool_ok():
+        return
+    for cmd, what in ((["apt-get", "install", "-y", "python3-venv"], "install python3-venv"),
+                      (["python3", "-m", "venv", "--clear", ESPTOOL_DIR], "make a folder for esptool"),
+                      ([ESPTOOL_DIR + "/bin/pip", "install", "--prefer-binary", "esptool==" + ESPTOOL_VERSION], "download esptool")):
+        if subprocess.run(cmd).returncode:
+            if cmd[0] == "apt-get" and not subprocess.run(["apt-get", "update"]).returncode and not subprocess.run(cmd).returncode:
+                continue                         # the package list was out of date
+            raise SystemExit("Couldn't %s, so drone tracking wasn't installed. The reason is above.\n"
+                             "Check the Pi's internet connection, then run this again." % what)
+    if not esptool_ok():
+        raise SystemExit("esptool was installed but doesn't run, so drone tracking wasn't installed.")
+
+
 def setup_drones():
     """sudo python3 sdr_status.py --setup-drones : add receive-only drone Remote ID (needs an ESP32-S3)."""
     need_root("--setup-drones")
-    print("Installing the ESP32 setup tool...")
-    subprocess.run(["apt-get", "install", "-y", "esptool"], check=True)
+    print("Installing the ESP32 setup tool. This can take a few minutes...")
+    install_esptool()
     print("Downloading the drone decoder and the receiver's program...")
     drone_files()
     os.makedirs(os.path.dirname(DRONE_GROUP_CONF), exist_ok=True)
@@ -447,7 +478,7 @@ def flash_drone(port):
         else:
             open(DRONE_PAUSE, "w").close()
             time.sleep(5)                 # SkyHarbor lets go of the port
-            tool = shutil.which("esptool") or shutil.which("esptool.py") or "esptool"
+            tool = ESPTOOL if os.path.exists(ESPTOOL) else shutil.which("esptool") or shutil.which("esptool.py") or "esptool"
             for extra in ([], ["--no-stub"]):      # the second way needs nothing but the chip's own loader
                 try:
                     r = subprocess.run([tool, "--chip", "esp32s3", "--port", "/dev/" + os.path.basename(ttys[0])] + extra
