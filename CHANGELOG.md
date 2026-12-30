@@ -2,6 +2,17 @@
 
 All notable changes to Pi SkyHarbor Feeder (formerly pi-sdr-feeder). Newest first.
 
+## 2.16.1 — 2026-12-29
+
+**The watchdog leaves a powered hub's other radios alone**
+
+- **It ignored the "has its own power supply" box.** When a radio on such a hub dropped off, it switched the Pi's USB power off for 20 seconds. That disconnected every radio on the hub, but the hub kept them powered, so the stuck one didn't get a power cut anyway.
+- **Now it resets only the socket of the radio that dropped,** if the hub can switch single sockets. The others keep running.
+- **If that doesn't help, or the hub can't do it,** your phone gets an alert that says to switch the hub's own power off and on, and how.
+- **Check the box is right** under USB ports on the Status page. Until you change it, it shows what the hub says about itself, and some hubs are wrong. If it's ticked for a hub without its own supply, the watchdog no longer cuts that hub's power.
+- Without a powered hub, and on Pis other than the Pi 4, nothing changes.
+- Tested with a simulated Pi 4 and hub, not on a real one.
+
 ## 2.16.0 — 2026-12-29
 
 **Add a USB GPS (optional)**

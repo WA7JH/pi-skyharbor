@@ -1048,6 +1048,101 @@ class Hub(UsbBench):
                 self.assertEqual(REAL_HUB_CAN_SWITCH("1-1.2"), individual)
 
 
+class PoweredHubWatchdog(Hub):
+    """The watchdog, when A and B are on a hub with its own power supply."""
+
+    def setUp(self):
+        super().setUp()
+        self.now, self.alerts, self.cycled = 1e9, [], []
+        for name, new in {"radio_lock": lambda wait: True, "wd_conf": lambda: dict(s.WATCHDOG_DEFAULTS), "_svc_state": lambda u: "active",
+                          "_page_cards": dict, "switchable_hubs": list, "usb_network_in_use": lambda: False, "drones_installed": lambda: False,
+                          "gps_installed": lambda: False, "PAGE_SETTINGS": os.path.join(self.dir, "none.json"),
+                          "pi_health": lambda: {"throttled": "0x0", "temp_c": 40},
+                          "wd_alert": lambda c, title, text, urgent=False: self.alerts.append(text),
+                          "usb_power_cycle": lambda c, ports: self.cycled.append(ports) or "USB power off 20 s"}.items():
+            p = mock.patch.object(s, name, new)
+            p.start()
+            self.addCleanup(p.stop)
+        for p in (mock.patch.object(s.os, "geteuid", return_value=0), mock.patch.object(s.time, "time", side_effect=lambda: self.now)):
+            p.start()
+            self.addCleanup(p.stop)
+        self.minutes(1)
+
+    def minutes(self, n):
+        for _ in range(n):
+            self.now += 60
+            s.watchdog()
+
+    def drop(self, at, dead=False):
+        serial = self.on_hub.pop(at) if dead else self.on_hub[at]
+        shutil.rmtree(os.path.join(self.usb, "1-1.%d%s" % (self.port, at)))
+        return serial
+
+    def own(self, value):
+        s.save_settings({"hubs": {"045b:0209": {"own": value}}})
+
+    def test_only_the_dropped_radios_socket_is_reset(self):
+        self.drop(".2")
+        self.minutes(3)
+        self.assertEqual((self.cycled, self.restarted, self.powered), ([], ["ais-catcher"], []))
+        self.assertEqual((self.socket_switch("1-1.2.2"), len(self.radios())), ("0", 2))
+        self.assertIn("it's back", next(text for ev, text in self.events if ev == "RESET"))
+
+    def test_a_radio_that_stays_dead_gets_three_resets_and_one_alert(self):
+        self.drop(".2", dead=True)
+        self.minutes(120)
+        self.assertEqual(([ev for ev, _ in self.events].count("RESET"), self.cycled, self.restarted), (3, [], []))
+        self.assertEqual(len(self.alerts), 2)                          # dropped, then what to do about it
+        self.assertIn("press Power off under Pi USB power", self.alerts[1])
+        self.assertEqual(self.socket_switch("1-1.2.2"), "0")          # left on
+
+    def test_a_hub_that_cannot_switch_single_sockets_is_left_alone(self):
+        self.can = False
+        self.drop(".2", dead=True)
+        self.minutes(60)
+        self.assertEqual((self.cycled, self.restarted, len(self.alerts)), ([], [], 2))
+        self.assertIn("still gone. It's on a hub", self.alerts[1])
+
+    def test_with_the_box_unticked_usb_power_is_switched_as_before(self):
+        self.own(False)
+        self.drop(".2", dead=True)
+        self.minutes(60)
+        self.assertEqual(len(self.cycled), 3)
+        self.assertNotIn("RESET", [ev for ev, _ in self.events])
+
+    def test_the_box_wins_over_what_the_hub_says(self):
+        self.device("1-1.2", bmAttributes="80")
+        self.assertEqual(s.powered_hubs(), set())
+        self.own(True)
+        self.assertEqual(s.powered_hubs(), {2})
+
+    def test_a_radio_straight_on_the_pi_gets_its_own_port_first_then_the_power(self):
+        self.plugged = {4: "B"}
+        self.drop(".2", dead=True)
+        self.radio(4, "B")
+        self.minutes(1)
+        self.plugged = {}
+        shutil.rmtree(os.path.join(self.usb, "1-1.4"))
+        self.minutes(60)
+        self.assertEqual(([ev for ev, _ in self.events].count("RESET"), len(self.cycled)), (1, 2))
+
+    def test_when_the_whole_hub_is_gone_usb_power_is_switched(self):
+        self.remove_hub()
+        self.minutes(5)
+        self.assertEqual(len(self.cycled), 1)
+
+    def test_something_else_in_that_socket_is_never_switched_off(self):
+        self.drop(".2", dead=True)
+        self.device("1-1.2.2", idVendor="1546", idProduct="01a7", bDeviceClass="02")
+        self.minutes(30)
+        self.assertEqual((self.cycled, [ev for ev, _ in self.events].count("RESET")), ([], 0))
+
+
+# Only its own tests, not the ones it would inherit from Hub.
+for _name in [n for n in dir(Hub) if n.startswith("test_")]:
+    setattr(PoweredHubWatchdog, _name, None)
+
+
 class UsbNetwork(UsbBench):
     """The watchdog must not cut the Pi off by switching USB power."""
 

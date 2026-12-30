@@ -41,7 +41,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = 8095
-VERSION = "2.16.0"
+VERSION = "2.16.1"
 
 # One entry per dongle, matched by the serial number written to its EEPROM.
 # The installer writes /opt/sdr-status/dongles.json; these are the defaults.
@@ -1739,7 +1739,8 @@ WATCHDOG_DEFAULTS = {
 }
 WATCHDOG_CONF_TEXT = """# SkyHarbor watchdog settings. Changes take effect at the next check (within a minute).
 # The watchdog checks the radios once a minute. If one disappears from USB it turns the
-# Pi's USB power off and on again and restarts the decoders. Every event goes to
+# Pi's USB power off and on again and restarts the decoders. For a radio on a hub with its
+# own power supply it resets only that radio's socket. POWER_CYCLE=0 stops both. Every event goes to
 # /var/log/skyharbor-watchdog.log and to the Watchdog section of the Status page.
 
 ENABLED=1
@@ -2728,6 +2729,68 @@ def apply_sockets_off():
             print("socket %s couldn't be turned off" % name)
 
 
+def hub_own(h, saved):
+    """The "has its own power supply" box for a hub. Until you've changed it, it's the hub's own word, which isn't always right."""
+    mine = saved.get(h["id"])
+    if isinstance(mine, dict) and isinstance(mine.get("own"), bool):
+        return mine["own"]
+    try:
+        return bool(int(read(os.path.join(USB_DEVICES, h["name"], "bmAttributes")), 16) & 0x40)
+    except ValueError:
+        return False
+
+
+def powered_hubs():
+    """The Pi ports that have a hub with its own power supply, going by the box on the Status page."""
+    saved = {}
+    for path in (PAGE_SETTINGS, SETTINGS_FILE):         # the watchdog is root, without the page's own folder
+        d = _load_json(path)
+        if isinstance(d, dict) and isinstance(d.get("hubs"), dict):
+            saved = d["hubs"]
+            break
+    return {n for n, h in usb_hubs().items() if hub_own(h, saved)}
+
+
+def reset_plan(port, tries):
+    """How the watchdog should reset a radio that dropped off this USB port: "power" (switch the Pi's USB
+    power, which every radio feels), a list of switch files (reset only the socket it was in), or None
+    (only a person can help). Without a hub that has its own supply it's always "power"."""
+    powered = powered_hubs()
+    if not powered:
+        return "power"
+    n = next((k for k, names in port_layout()["usb"].items() if port in names), None)
+    hub = None if n else find_socket(port or "")
+    if not n and not hub:                    # its hub has gone or moved: leave what still works alone
+        return None
+    paths = []
+    if n and not port_devices(n):
+        paths = port_switches(n)
+    elif hub and not socket_devices(port) and ports_switchable() and hub_can_switch(port.rpartition(".")[0]):
+        paths = socket_switches(port)
+    if hub and hub["port"] in powered:       # the Pi can't cut this one's power, so switching it would only disturb the others
+        return paths or None
+    return paths if paths and not tries else "power"
+
+
+def reset_sockets(c, plans):
+    """As root: turn only these sockets off for a while and on again."""
+    paths = [p for plan in plans for p in plan]
+
+    def stop(*_):
+        raise SystemExit("stopped")
+    old = signal.signal(signal.SIGTERM, stop)           # so stopping the service still turns them back on
+    off = max(5, min(wd_num(c, "POWER_OFF_SECONDS"), 60))
+    try:
+        ok = _set_switches(paths, False)
+        time.sleep(off)
+    finally:
+        if not _set_switches(paths, True):
+            time.sleep(3)
+            _set_switches(paths, True)
+        signal.signal(signal.SIGTERM, old)
+    return "only its own USB socket off %d s" % off if ok else "its USB socket didn't take the reset"
+
+
 def hubs_data(radios, cards, switch, ports_off=(), power=None):
     """For the status page: each hub with its sockets. A hub that's away because its power or its
     port's data is off is shown as it was, with "gone" set."""
@@ -2756,12 +2819,8 @@ def hubs_data(radios, cards, switch, ports_off=(), power=None):
                             "can": bool(switch and restart_ready() and _hub_model(chip) in can and socket_switches(name))})
         mine = saved.get(h["id"])
         mine = mine if isinstance(mine, dict) else {}
-        try:                                        # the hub's own word for it, which isn't always right
-            says = bool(int(read(os.path.join(USB_DEVICES, h["name"], "bmAttributes")), 16) & 0x40)
-        except ValueError:
-            says = False
         out.append({"port": n, "id": h["id"], "usb": hub_usb(n), "sockets": sockets, "flip": mine.get("flip") is True, "gone": False,
-                    "own": mine["own"] if isinstance(mine.get("own"), bool) else says})
+                    "own": hub_own(h, saved)})
         _seen["hubs"][n] = out[-1]
     for n, h in list(_seen["hubs"].items()):
         if n in hubs:
@@ -3547,18 +3606,51 @@ def watchdog():
 
         # Each radio has its own tries, counted until it's back, so one that comes and goes
         # can't earn a dead one any more power cycles.
-        trying = [d for d in down if not st["missing"][d["serial"]]["gave_up"]]
-        if trying and c.get("POWER_CYCLE", "1") == "1" and usb_storage_in_use():
+        trying = [d for d in down if not st["missing"][d["serial"]]["gave_up"]] if c.get("POWER_CYCLE", "1") == "1" else []
+
+        def plan(d):
+            return reset_plan(st["ports"].get(d["serial"]), st["missing"][d["serial"]]["cycles"])
+
+        # On a hub with its own supply the Pi can't cut a radio's power. Reset only that radio's socket,
+        # if the hub can, and never the Pi's USB power: that would only disconnect the ones that work.
+        plans = {d["serial"]: plan(d) for d in trying}
+        for d in trying:
+            m = st["missing"][d["serial"]]
+            most = m["cycles"] >= wd_num(c, "MAX_CYCLES")
+            if plans[d["serial"]] is None or (most and plans[d["serial"]] != "power"):
+                m["gave_up"] = True
+                tried = " after %d resets of its own socket" % m["cycles"] if m["cycles"] else ""
+                wd_log("GAVE UP", "%s still gone%s; needs its hub's own power switched off and on" % (label(d), tried), hl())
+                wd_alert(c, "%s radio needs a power cut" % d.get("name", "radio"),
+                         "%s is still gone%s. It's on a hub with its own power supply, so the Pi can't cut its power. On the Status "
+                         "page, press Power off under Pi USB power and follow the steps for the hub. Your other radios were left alone."
+                         % (label(d), tried), urgent=True)
+        single = [d for d in trying if isinstance(plans[d["serial"]], list) and not st["missing"][d["serial"]]["gave_up"]
+                  and now - st["missing"][d["serial"]].get("tried", 0) >= wd_num(c, "CYCLE_GAP_MINUTES") * 60]
+        if single:
+            how = reset_sockets(c, [plans[d["serial"]] for d in single])
+            time.sleep(15)
+            usb = radios()
+            for d in single:
+                s, m = d["serial"], st["missing"][d["serial"]]
+                m["tried"], m["cycles"] = now, m["cycles"] + 1
+                wd_log("RESET", "try %d for %s: %s; %s" % (m["cycles"], d.get("name", s), how, "it's back" if s in usb else "still gone"), hl())
+                if s in usb and d.get("service") and _svc_enabled(d["service"]):
+                    st["restarts"][d["service"]] = time.time()
+                    wd_log("RESTART", "%s after the reset: %s" % (d["service"], _restart(d["service"])), hl())
+
+        trying = [d for d in trying if plans[d["serial"]] == "power"]
+        if trying and usb_storage_in_use():
             for d in trying:
                 st["missing"][d["serial"]]["gave_up"] = True
             wd_log("GAVE UP", "This Pi runs from a USB drive, so USB power is never switched; "
                    "%s needs a hands-on check" % ", ".join(label(d) for d in trying), hl())
-        elif trying and c.get("POWER_CYCLE", "1") == "1" and usb_network_in_use():
+        elif trying and usb_network_in_use():
             for d in trying:
                 st["missing"][d["serial"]]["gave_up"] = True
             wd_log("GAVE UP", "This Pi has a USB network adapter, so the watchdog doesn't switch USB power; "
                    "%s needs a hands-on check" % ", ".join(label(d) for d in trying), hl())
-        elif trying and c.get("POWER_CYCLE", "1") == "1":
+        elif trying:
             for d in trying:
                 m = st["missing"][d["serial"]]
                 if m["cycles"] >= wd_num(c, "MAX_CYCLES"):
@@ -3568,7 +3660,8 @@ def watchdog():
                     wd_alert(c, "%s radio still down" % d.get("name", "radio"),
                              "%s is still gone after %d USB power cycles. It needs a hands-on check."
                              % (label(d), m["cycles"]), urgent=True)
-            trying = [d for d in trying if not st["missing"][d["serial"]]["gave_up"]]
+            trying = [d for d in trying if not st["missing"][d["serial"]]["gave_up"]
+                      and now - st["missing"][d["serial"]].get("tried", 0) >= wd_num(c, "CYCLE_GAP_MINUTES") * 60]
             if trying and now - st["last_cycle"] >= wd_num(c, "CYCLE_GAP_MINUTES") * 60:
                 ports = {st["ports"][d["serial"]] for d in trying if d["serial"] in st["ports"]}
                 how = usb_power_cycle(c, ports)
@@ -5252,7 +5345,7 @@ function renderWd(w){
   : 'uhubctl not installed yet, so it can only reset USB, not switch its power');
  const offs = w.off || [];
  if(offs.length) bits.push('leaving ' + offs.join(' and ') + ' alone: USB data turned off');
- if(w.gave_up) bits.push((w.cycles ? 'stopped power-cycling after ' + w.cycles + ' tries' : 'not switching USB power') + ': a radio needs a hands-on check');
+ if(w.gave_up) bits.push((w.cycles ? 'gave up after ' + w.cycles + (w.cycles === 1 ? ' try' : ' tries') : 'not switching USB power') + ': a radio needs a hands-on check');
  let h = `<div class="item"><span class="dot${on ? (w.missing.length ? ' down' : '') : ' amber'}"></span>
    <div class="grow">${on ? (w.missing.length ? 'A radio is missing' : offs.length ? 'All other radios present' : 'All radios present') : (w.paused && fresh ? 'Paused while USB power is off' : w.enabled ? 'Not running' : 'Off')}
    <div class="sub">${esc(bits.join(' · '))}</div></div></div>`;
