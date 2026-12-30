@@ -41,7 +41,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = 8095
-VERSION = "2.15.0"
+VERSION = "2.16.0"
 
 # One entry per dongle, matched by the serial number written to its EEPROM.
 # The installer writes /opt/sdr-status/dongles.json; these are the defaults.
@@ -511,6 +511,214 @@ def flash_drone(port):
     write_radio_result({"kind": "drone", "ok": res["ok"], "message": res["message"], "changed": res["ok"]})
 
 
+# ---------------------------------------------------------------- GPS ----------
+# Optional: a USB GPS (set up with --setup-gps). gps.py runs as its own service, skyharbor-gps, and
+# leaves what it knows in GPS_DIR. chrony keeps the Pi's clock right, from the internet or the GPS,
+# and gives the time (NTP) to the local network if that's turned on.
+GPS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gps.py")
+GPS_FILE_SHA = "aee0f47ebf286016d947c7dea26a2bcea41d73ba3934dda1fe34ff2677a9f864"
+GPS_SERVICE = "skyharbor-gps"
+GPS_UNIT = "/etc/systemd/system/skyharbor-gps.service"
+GPS_CONF = "/etc/skyharbor/gps.conf"
+GPS_DIR = "/run/skyharbor-gps"
+GPS_OLD = 15                  # seconds without news before the reader counts as stopped
+CHRONY_CONF = "/etc/chrony/chrony.conf"
+CHRONY_GPS = "/etc/chrony/conf.d/skyharbor-gps.conf"
+CHRONY_LAN = "/etc/chrony/conf.d/skyharbor-lan.conf"      # there while the Pi gives time to the network
+LAN_NETS = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7", "fe80::/10"]      # home and office networks only
+TIME_RE = re.compile(r"skyharbor-time\.(on|off)\Z")
+CHRONY_GPS_TEXT = """# SkyHarbor: time from the USB GPS. "delay" tells chrony how rough it is (about 0.1 s either way),
+# so it goes by internet time whenever that's good, and by the GPS when it isn't.
+refclock SOCK /run/chrony/skyharbor.sock refid GPS poll 4 delay 0.2 precision 0.01
+"""
+GPS_UNIT_TEXT = """[Unit]
+Description=SkyHarbor GPS reader (position, satellites and time from a USB GPS)
+After=chrony.service
+
+[Service]
+ExecStart=/usr/bin/python3 /opt/sdr-status/gps.py
+RuntimeDirectory=skyharbor-gps
+RuntimeDirectoryMode=0755
+StateDirectory=skyharbor-gps
+Restart=always
+RestartSec=10
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+# /run/chrony is made anew when chrony restarts, so allow all of /run
+ReadWritePaths=/run
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def gps_installed():
+    return os.path.exists(GPS_UNIT)
+
+
+def gps_info():
+    """What the reader last said, or None if it isn't installed. "state" is "stopped" if it has gone silent."""
+    if not gps_installed():
+        return None
+    d = _load_json(os.path.join(GPS_DIR, "gps.json"))
+    d = d if isinstance(d, dict) else {}
+    if not d or _gps_age(d) > GPS_OLD:
+        d = dict(d, state="stopped", fix=False, mode=0, inUse=0, sats=[], feeding=False, clients=d.get("clients") or [])
+    d["serving"], d["can_switch"], d["address"] = os.path.exists(CHRONY_LAN), restart_ready(), my_address() or ""
+    d["at"] = time.time()
+    return d
+
+
+_gps_seen = {"at": None, "since": 0.0}
+
+
+def _gps_age(d):
+    """How long the reader has said the same thing, by a clock that can't be moved."""
+    now = time.monotonic()
+    if d.get("at") != _gps_seen["at"]:
+        _gps_seen.update(at=d.get("at"), since=now)
+    return now - _gps_seen["since"]
+
+
+def gps_card():
+    """The GPS card and bar button on the Status page, or None if there's no GPS set up."""
+    d = gps_info()
+    if d is None:
+        return None
+    state, label = {"ok": ("green", "FIX"), "lost": ("red", "UNPLUGGED"), "stopped": ("amber", "READER NOT RUNNING"),
+                    "starting": ("amber", "STARTING")}.get(d["state"], ("amber", "NOT WORKING"))
+    if d["state"] == "ok" and not d.get("fix"):
+        state, label = "amber", "NO FIX YET"
+    clock = d.get("clock") or {}
+    return {"state": state, "label": label, "detail": d.get("detail") or "", "in_use": d.get("inUse") or 0, "in_view": len(d.get("sats") or []),
+            "mode": d.get("mode") or 0, "name": d.get("name") or "", "source": clock.get("source") or "none", "serving": d["serving"],
+            "clients": len(d.get("clients") or [])}
+
+
+def gps_sky():
+    d = _load_json(os.path.join(GPS_DIR, "sky.json")) if gps_installed() else None
+    return d if isinstance(d, dict) and "shots" in d else {"now": int(time.time() * 1000), "mins": 0, "known": 0, "shots": [], "blocked": []}
+
+
+def request_time(on):
+    """The page's switch: give the time to the local network, or stop."""
+    if not gps_installed():
+        return 400, "No GPS is set up on this Pi"
+    if not restart_ready():
+        return 503, "The switch isn't set up on this Pi yet"
+    try:
+        open(os.path.join(RESTART_DIR, "skyharbor-time." + ("on" if on else "off")), "w").close()
+    except OSError:
+        return 503, "Couldn't pass the request on"
+    return 200, "Turning it %s..." % ("on" if on else "off")
+
+
+def serve_time(on):
+    """As root: chrony answers the local network's time requests, or stops. Nothing restarts, so the clock isn't disturbed."""
+    if on:
+        with open(CHRONY_LAN, "w") as f:
+            f.write("# SkyHarbor: give the time to the local network. Turn it off on SkyHarbor's GPS page.\n"
+                    + "".join("allow %s\n" % n for n in LAN_NETS))
+    elif os.path.exists(CHRONY_LAN):
+        os.remove(CHRONY_LAN)
+    for n in LAN_NETS:
+        subprocess.run(["chronyc", "allow" if on else "deny", n], capture_output=True, timeout=20)
+
+
+def _gps_module():
+    spec = importlib.util.spec_from_file_location("skyharbor_gps", GPS_FILE)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def gps_file():
+    """As root: fetch the reader if it's missing or out of date. True if it changed."""
+    if _file_sha(GPS_FILE) == GPS_FILE_SHA:
+        return False
+    _get_checked(update_src() + "gps.py", GPS_FILE_SHA, GPS_FILE)
+    return True
+
+
+def pick_gps(mod, given=""):
+    """Which port the GPS is on: "auto" for one that says it's a GPS. Any other device is only used if you choose it."""
+    if given:
+        if not os.path.exists(given):
+            raise SystemExit("There's nothing at %s" % given)
+        return given
+    found, others = mod.find_ports()
+    if found:
+        print("Found a GPS: %s" % mod.short_name(found[0]))
+        return "auto"
+    before = mod.conf_port()
+    if before != "auto":
+        print("Keeping the port chosen before: %s" % before)
+        return before
+    if not others:
+        print("No GPS is plugged in yet. SkyHarbor will find it when you plug it in.")
+        return "auto"
+    print("None of the USB serial devices says it's a GPS. These could be one:")
+    for i, p in enumerate(others, 1):
+        print("  %d. %s" % (i, mod.short_name(p)))
+    print("Only choose one if you're sure. Opening the wrong one can reset a mesh radio or key a transmitter.")
+    try:
+        a = input("Number of the GPS (or press Enter if it isn't here): ").strip()
+    except EOFError:
+        a = ""
+    return others[int(a) - 1] if a.isdigit() and 1 <= int(a) <= len(others) else "auto"
+
+
+def setup_gps(given=""):
+    """sudo python3 sdr_status.py --setup-gps [port] : add a USB GPS and a time server for the local network."""
+    need_root("--setup-gps")
+    gps_file()
+    port = pick_gps(_gps_module(), given)
+    print("Installing chrony, which keeps the Pi's clock right...")
+    env = dict(os.environ, DEBIAN_FRONTEND="noninteractive")
+    cmd = ["apt-get", "install", "-y", "chrony"]
+    if subprocess.run(cmd, env=env).returncode and (subprocess.run(["apt-get", "update"]).returncode or subprocess.run(cmd, env=env).returncode):
+        raise SystemExit("Couldn't install chrony, so the GPS wasn't set up. The reason is above.")
+    if not re.search(r"^\s*confdir\s+/etc/chrony/conf\.d\b", read(CHRONY_CONF), re.M):
+        raise SystemExit("%s doesn't read /etc/chrony/conf.d, so the GPS wasn't set up. Add this line to it and\n"
+                         "run this again:  confdir /etc/chrony/conf.d" % CHRONY_CONF)
+    os.makedirs(os.path.dirname(GPS_CONF), exist_ok=True)
+    first = not gps_installed()
+    with open(GPS_CONF, "w") as f:
+        f.write("# The GPS's port, or auto to find one that says it's a GPS.\nPORT=%s\n" % port)
+    with open(CHRONY_GPS, "w") as f:
+        f.write(CHRONY_GPS_TEXT)
+    subprocess.run(["systemctl", "restart", "chrony"], check=False)
+    if _svc_state("chrony") != "active":         # never leave the Pi without its clock
+        os.remove(CHRONY_GPS)
+        subprocess.run(["systemctl", "restart", "chrony"], check=False)
+        raise SystemExit("chrony didn't start with the GPS added, so that was undone. See: journalctl -u chrony")
+    if first:
+        serve_time(True)
+    with open(GPS_UNIT, "w") as f:
+        f.write(GPS_UNIT_TEXT)
+    subprocess.run(["systemctl", "daemon-reload"], check=True)
+    subprocess.run(["systemctl", "enable", GPS_SERVICE], check=True)
+    subprocess.run(["systemctl", "restart", GPS_SERVICE], check=True)
+    ip = my_address() or "<this Pi>"
+    print("The GPS is set up. Open http://%s:%d/gps to see the sky and the time server.\n"
+          "The first fix can take a few minutes, with a clear view of the sky.%s"
+          % (ip, PORT, "\nTo give your devices the time, set their NTP server to %s" % ip if os.path.exists(CHRONY_LAN) else ""))
+
+
+def remove_gps():
+    """sudo python3 sdr_status.py --remove-gps : undo --setup-gps. chrony stays, and keeps the clock right from the internet."""
+    need_root("--remove-gps")
+    subprocess.run(["systemctl", "disable", "--now", GPS_SERVICE], check=False)
+    for path in (GPS_UNIT, GPS_CONF, CHRONY_GPS, CHRONY_LAN):
+        if os.path.exists(path):
+            os.remove(path)
+    subprocess.run(["systemctl", "daemon-reload"], check=False)
+    subprocess.run(["systemctl", "restart", "chrony"], check=False)
+    print("The GPS and the time server are removed.")
+
+
 def read(path):
     try:
         with open(path) as f:
@@ -653,7 +861,7 @@ def status():
     others = [{"serial": u["eff"] or "(none)", "usb_port": u["usb_port"], "product": u["product"]}
               for u in listed if u["eff"] not in known]
     return {"host": socket.gethostname(), "time": time.strftime("%H:%M:%S"), "version": VERSION,
-            "dongles": cards, "others": others, "shared": shared_serials(listed), "drones": drone_card(),
+            "dongles": cards, "others": others, "shared": shared_serials(listed), "drones": drone_card(), "gps": gps_card(),
             "can_restart": restart_ready(), "restartable": restart_labels(),
             "update": _upd["latest"] if update_available() else None}
 
@@ -1186,6 +1394,7 @@ SYMBOLS = {  # name -> (sha256, content type)
     "mapdraw.js": ("bfa584e886549d503626904b8ec8da104e97a0fcde4fe507f2deb5438535935d", "application/javascript"),
     "mapdraw.css": ("2af55999b3042634b8881eb3c6d12764c006473d2556c30a0b00accdb0bfb367", "text/css"),
     "aircraft.js": ("473310c9e8ff5d267669bbe272409180b765f2e1376414255304d796ef2bfadd", "application/javascript"),
+    "gps-sky.js": ("f2579ad4ab9e881537af44fecdedfba887b31aea089cdc31d1d985eec509ab78", "application/javascript"),
     "sym0.png": ("b22875a93e0a114b4d4e6da1089349fabfc82cf0ceff78b5f3e2d72ef357847f", "image/png"),
     "sym1.png": ("cbc5d527fb3d063637a89ad06af5d923f6fcc9e616a8801e2be0aeb502d75d12", "image/png"),
     "sym2.png": ("97c73ed53e93a35a2be00ce84abf82c7e6fc4772388e1efd3c120c6ce594c4a5", "image/png"),
@@ -1297,7 +1506,9 @@ window.shBar = function(j) {
   const ub = document.getElementById('updb'); ub.hidden = !j.update; if (j.update) ub.textContent = 'Update ' + j.update;
   document.getElementById('chips').innerHTML = j.dongles.map(d =>
     `<a class="chip ${esc(d.state)}" href="/status#r-${esc(d.serial)}" title="${esc(d.name + ' · ' + d.band + ': ' + d.label)}"><i></i>${esc(SHORT[d.service] || d.name)}<span>${d.power_off ? 'no power' : d.port_off ? 'data off' : d.state === 'red' ? 'unplugged' : d.not_updating && d.state === 'amber' ? 'not updating' : d.state === 'amber' ? 'quiet' : rate(d.per_min)}</span></a>`).join('')
-    + (j.drones ? `<a class="chip ${esc(j.drones.state)}" href="/status#r-drones" title="${esc('Drones: ' + j.drones.label)}"><i></i>DRONE<span>${j.drones.state === 'red' ? 'unplugged' : j.drones.state === 'amber' ? 'not ready' : j.drones.count + ' heard'}</span></a>` : '');
+    + (j.drones ? `<a class="chip ${esc(j.drones.state)}" href="/status#r-drones" title="${esc('Drones: ' + j.drones.label)}"><i></i>DRONE<span>${j.drones.state === 'red' ? 'unplugged' : j.drones.state === 'amber' ? 'not ready' : j.drones.count + ' heard'}</span></a>` : '')
+    + (j.gps ? `<a class="chip ${esc(j.gps.state)}" href="/gps" title="${esc('GPS: ' + j.gps.label)}"><i></i>GPS<span>${j.gps.state === 'red' ? 'unplugged' : j.gps.state === 'green' ? j.gps.in_use + ' used' : j.gps.label === 'NO FIX YET' ? 'no fix' : 'not ready'}</span></a>` : '');
+  document.getElementById('gpslink').hidden = !j.gps;
 };
 let busy = false;
 async function poll() {
@@ -1340,6 +1551,7 @@ def bar(cur, view_title=None):
             '<span class="ver">%s</span></a><a class="updb" id="updb" href="/status#updates" hidden>Update</a>'
             '<nav class="navs" aria-label="SkyHarbor">' % VERSION
             + link("/", "Map", "map") + link("/status", "Status", "status")
+            + '<span id="gpslink"%s>%s</span>' % ("" if cur == "gps" else " hidden", link("/gps", "GPS", "gps"))
             + '<span class="pg"><button type="button" class="nav%s" id="pgbtn" aria-haspopup="true" '
               'aria-expanded="false">%s</button><span class="pgmenu" id="pgmenu" role="menu" hidden></span>'
               '</span></nav><span class="chips" id="chips" aria-label="Radios"></span><span id="meta"></span>'
@@ -1371,6 +1583,7 @@ RESTARTABLE = {
     "pfclient": (["pfclient"], "the Plane Finder feeder (pfclient)"),
     "opensky": (["opensky-feeder"], "the OpenSky Network feeder"),
     APRS_SERVICE: ([APRS_SERVICE], "APRS receive (Dire Wolf)"),
+    GPS_SERVICE: ([GPS_SERVICE], "the GPS reader"),
 }
 RUN_DIR = os.environ.get("RUNTIME_DIRECTORY", "/run/sdr-status").split(":")[0]
 RESTART_DIR = os.path.join(RUN_DIR, "restart")
@@ -1469,6 +1682,13 @@ def restart_helper():
             continue
         if n == TEST_REQUEST:
             send_test_alert()
+            continue
+        if TIME_RE.match(n):
+            try:
+                if gps_installed():
+                    serve_time(TIME_RE.match(n).group(1) == "on")
+            except (OSError, subprocess.SubprocessError) as e:
+                print("time server switch failed: %r" % e)
             continue
         if n == UPDATE_REQUEST:
             try:
@@ -1722,6 +1942,11 @@ def alerts_data():
         state, text = ("bad", "Not working") if told.get("told") else ("off", "Paused, because you turned it off") if drone_is_off() \
             else ("ok", "OK now") if d["state"] == "green" else ("wait", "Alerts start once the receiver is listening")
         radios.append({"name": "Drones", "quiet": 0, "state": state, "text": text, "kind": "drones", "at": told.get("at") if state == "bad" else None})
+    d, told = st.get("gps"), w.get("gps") or {}
+    if d:
+        state, text = ("bad", "Not working") if told.get("told") else ("off", "Paused, because you turned it off") if gps_is_off() \
+            else ("ok", "OK now") if d["state"] == "green" else ("wait", "Alerts start once it has a fix")
+        radios.append({"name": "GPS", "quiet": 0, "state": state, "text": text, "kind": "gps", "at": told.get("at") if state == "bad" else None})
     fresh = time.time() - w.get("last_run", 0) < 180
     return {"on": bool(w.get("alerts")), "running": bool(fresh and w.get("enabled")), "last": last_alert(), "radios": radios,
             "can_test": bool(w.get("alerts")) and restart_ready(), "busy": test_busy(), "site": site_name(), "page_name": page_name()}
@@ -3179,6 +3404,36 @@ def watch_drone(st, card, warn, good):
                  if card.get("boards") else "The drone receiver is gone from USB", True)
 
 
+GPS_NO_FIX = 30               # checks (minutes) without a fix before the alert
+
+
+def gps_is_off():
+    """True if the GPS's port, or the hub it may be on, was turned off from the page."""
+    return bool(load_power()) or any(p.get("pic") in ("Device", "Hub") for p in list(load_ports_off().values()) + load_sockets_off())
+
+
+def watch_gps(st, card, warn, good):
+    """Alert once if a GPS that had a fix is gone, has stopped or has had no fix for half an hour, and once more when it's back."""
+    if not card:
+        st.pop("gps", None)
+        return
+    m = st.setdefault("gps", {"ok": False, "bad": 0, "nofix": 0, "told": ""})
+    if gps_is_off():
+        m.update(bad=0, nofix=0)
+    elif card["state"] == "green":
+        if m["told"]:
+            good("The GPS has a fix again")
+        m.update(ok=True, bad=0, nofix=0, told="")
+    elif m["ok"]:
+        no_fix = card["label"] == "NO FIX YET"
+        m["bad"], m["nofix"] = 0 if no_fix else m["bad"] + 1, m["nofix"] + 1 if no_fix else 0
+        if m["told"] or not (m["bad"] >= STOPPED_CHECKS or m["nofix"] >= GPS_NO_FIX):
+            return
+        m["told"], m["at"] = "bad", time.time()
+        warn("GPS", "GPS isn't working", "The GPS has had no fix for %d minutes. Check its antenna and its view of the sky" % GPS_NO_FIX if no_fix
+             else "The GPS is gone from USB" if card["state"] == "red" else "The GPS is plugged in, but isn't sending anything", True)
+
+
 def watchdog():
     """One check (run once a minute as root by skyharbor-watchdog.timer)."""
     if os.geteuid() != 0:
@@ -3388,6 +3643,13 @@ def watchdog():
                     wd_log("BACK", text, hl())
                     wd_alert(c, "drone receiver is OK again", text + ".")
                 watch_drone(st, page["drones"], warn, drones_good)
+
+            def gps_good(text):
+                wd_log("BACK", text, hl())
+                wd_alert(c, "GPS is OK again", text + ".")
+            page = _page_status() if gps_installed() else {}
+            if "gps" in page:
+                watch_gps(st, page["gps"], warn, gps_good)
         except Exception as e:           # never let this stop the check from being saved
             print("alerts: %r" % e)
 
@@ -3401,7 +3663,7 @@ def watchdog():
                "connected": connected, "hub_switch": chips,
                "quiet": {u: wd_num(c, "QUIET_ALERT_MINUTES_" + k) for u, k in QUIET_KEYS.items()},
                "trouble": {s: {"told": m["told"], "at": m.get("at")} for s, m in (st.get("trouble") or {}).items() if m.get("told")},
-               "heard": sorted(st.get("heard") or {}), "drone": st.get("drone") or {},
+               "heard": sorted(st.get("heard") or {}), "drone": st.get("drone") or {}, "gps": st.get("gps") or {},
                "not_watched": [d["serial"] for d in DONGLES if d.get("service") and not _svc_enabled(d["service"])],
                "cycles": max((m["cycles"] for m in gone if m["gave_up"]), default=0),
                "gave_up": any(m["gave_up"] for m in gone)}
@@ -3575,6 +3837,12 @@ def setup():
             drone_files()
         except (OSError, ValueError) as e:
             print("drone files not updated: %s" % e)
+    if gps_installed():                  # and a newer GPS reader
+        try:
+            if gps_file():
+                subprocess.run(["systemctl", "restart", GPS_SERVICE], check=False)
+        except (OSError, ValueError) as e:
+            print("GPS reader not updated: %s" % e)
     print("SkyHarbor setup done. Now run:  systemctl restart sdr-status")
 
 
@@ -4697,10 +4965,22 @@ function renderStatus(){
     <div class="row"><span>USB</span><span title="${esc(d.usb_port || '')}">${esc(d.usb_place || d.usb_port || '-')}</span></div>
     <div class="row"><span>Service</span><span>${esc(d.service)}: ${esc(d.service_state)}</span></div>
     ${btn ? `<div class="acts">${btn}</div>` : ''}
-   </div></section>`}).join('') + droneCard(j.drones);
+   </div></section>`}).join('') + droneCard(j.drones) + gpsCard(j.gps);
  j.dongles.forEach(d=>prev[d.serial]=d.per_min);
  document.getElementById('others').innerHTML = j.shared.map(x => `<div style="color:#f0b040;margin-bottom:6px"><b>${x.ports.length} SDRs share serial <span class="mono">${esc(x.serial)}</span></b> (USB ${esc(x.ports.join(', '))}), so SkyHarbor can't tell them apart. <a href="/radios" style="color:var(--link)">Give each its own number in Radio setup</a></div>`).join('') + (j.others.length ? 'Other SDRs detected: ' + j.others.map(x=>`<span class="mono">${esc(x.serial)}</span> on USB ${esc(x.usb_port)}`).join(', ') + ' · <a href="/radios" style="color:var(--link)">Set it up in Radio setup</a>' : '');
  if(!scrolled && location.hash){ scrolled = true; const el = document.getElementById(location.hash.slice(1)); if(el) el.scrollIntoView(); }
+}
+const CLOCK = {net:'internet time', gps:'the GPS', local:'its own clock', none:'not set yet'};
+function gpsCard(d){
+ if(!d) return '';
+ return `<section class="card ${d.state}" id="r-gps"><div class="state">${esc(d.label)}</div><div class="body">
+  <div class="title">GPS</div><div class="band">Position, satellites and time</div>
+  <div class="big">${d.in_use} <span class="unit">of ${d.in_view} satellites in use</span></div>
+  ${d.name ? `<div class="row"><span>Receiver</span><span>${esc(d.name)}</span></div>` : ''}
+  ${d.detail ? `<div class="row"><span>Problem</span><span>${esc(d.detail)}</span></div>` : ''}
+  <div class="row"><span>Pi's clock goes by</span><span>${CLOCK[d.source] || ''}</span></div>
+  <div class="row"><span>Time server</span><span>${d.serving ? d.clients + (d.clients === 1 ? ' device' : ' devices') + ' today' : 'Off'}</span></div>
+  <div class="acts"><a class="rs" style="display:inline-flex;align-items:center;text-decoration:none" href="/gps">Sky view and time server</a></div></div></section>`;
 }
 let droneMsg = '';
 function droneCard(d){
@@ -4998,7 +5278,7 @@ function renderAlerts(){
    <div class="grow"><div class="t">${esc(title)}</div><div class="sub" role="status"${a.on && l ? ` style="color:${l.ok ? color.ok : color.bad}"` : ''}>${a.on ? esc(busy ? 'Sending a test...' : testMsg || last)
      : 'To set them up with a QR code, run this on the Pi: <code>sudo python3 /opt/sdr-status/sdr_status.py --add-phone</code>'}</div></div>
    ${a.on ? `<button type="button" class="rs" id="testalert"${busy || !a.can_test ? ' disabled' : ''}>${busy ? 'Sending...' : 'Send test alert'}</button>` : ''}</div>`
-  + (a.on ? a.radios.map(r => `<div class="item"><div class="who">${esc(r.name)}</div><div class="grow">Drops off USB · ${r.kind === 'drones' ? 'stops sending' : 'program stops' + (r.quiet ? ' · silent for ' + span(r.quiet) : '')}
+  + (a.on ? a.radios.map(r => `<div class="item"><div class="who">${esc(r.name)}</div><div class="grow">Drops off USB · ${r.kind === 'gps' ? 'stops sending · no fix for 30 minutes' : r.kind === 'drones' ? 'stops sending' : 'program stops' + (r.quiet ? ' · silent for ' + span(r.quiet) : '')}
     <div class="sub" style="color:${color[r.state]}">${esc(r.text)}${r.at ? ', alert sent ' + esc(when(r.at)) : ''}</div></div></div>`).join('') : '');
 }
 async function tickAlerts(){ try{ A = await (await fetch('/alerts.json', {cache:'no-store'})).json(); renderAlerts(); renderSite(); }catch(e){} }
@@ -5551,6 +5831,147 @@ tick(); setInterval(tick, 2000);
 </script></body></html>"""
 
 
+GPS_PAGE = r"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>__SITE__ GPS</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<style>
+:root{--bg:#14181d;--card:#1f252c;--txt:#e8ecf0;--dim:#93a0ad;--line:#2c343d;--link:#7cc4ff;--green:#69be28;--display:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--txt);font:15px/1.45 var(--display)}
+__BAR_CSS__
+main{padding:16px 20px 28px;display:grid;gap:14px;max-width:1500px;margin:0 auto}
+.box{background:var(--card);border-radius:12px;padding:14px 16px}
+h2{margin:0 0 10px;font-size:16px}
+.dim{color:var(--dim)}
+#msg{border:1px solid #e0a020;background:#2a2616}
+.sky{display:grid;grid-template-columns:minmax(0,1fr) 300px;gap:14px}
+.view{background:#060d18;border:1px solid var(--line);border-radius:12px;overflow:hidden;align-self:start}
+.pic{position:relative}
+.pic canvas{display:block;width:100%;height:clamp(340px,58vh,620px);touch-action:pan-y;cursor:grab}
+.pic canvas.drag{cursor:grabbing}
+.pic canvas:focus-visible{outline:2px solid var(--green);outline-offset:-3px}
+#skyViews{position:absolute;left:12px;top:12px;display:flex;background:#1f252c;border:1px solid #3a4654;border-radius:8px;overflow:hidden}
+#skyViews button{border:0;background:none;min-height:40px;padding:0 13px;color:var(--dim);font:inherit;cursor:pointer}
+#skyViews button[aria-pressed=true]{background:var(--green);color:#0b1a04;font-weight:600}
+.fix{position:absolute;right:14px;top:12px;text-align:right;pointer-events:none;font-size:13px;color:var(--dim)}
+.fix b{display:block;font-size:20px;color:var(--txt)}
+.zoom{position:absolute;right:12px;bottom:12px;display:grid;gap:4px}
+.zoom button{width:40px;height:40px;border-radius:8px;border:1px solid #3a4654;background:#1f252c;color:var(--txt);font-size:18px;cursor:pointer}
+.ctl{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:10px 12px;border-top:1px solid var(--line);background:var(--card)}
+#skySys{display:contents}
+.btn{min-height:40px;padding:0 14px;border-radius:8px;border:1px solid #3a4654;background:#283038;color:var(--txt);font:600 14px var(--display);cursor:pointer}
+.btn:disabled{opacity:.45;cursor:default}
+.btn[aria-pressed=true]{border-color:var(--green);box-shadow:inset 0 0 0 1px var(--green)}
+.btn i{display:inline-block;width:11px;height:11px;border-radius:50%;margin-right:7px;vertical-align:-1px}
+.when{flex:1 1 220px;display:flex;gap:10px;align-items:center;color:var(--dim);font-size:14px}
+.when input{flex:1;min-width:0;height:32px;accent-color:var(--green)}
+.when output{min-width:100px}
+#skyNote{margin:0;padding:10px 12px;border-top:1px solid var(--line);background:var(--card);color:var(--dim);font-size:13px}
+.side{display:grid;grid-template-rows:auto minmax(0,1fr);gap:14px;min-height:0}
+#skyWho{display:flex;align-items:center;gap:10px;font-size:20px;font-weight:700;margin-bottom:10px}
+#skyWho i{width:14px;height:14px;border-radius:50%}
+dl{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px 12px;margin:0}
+dt{font-size:13px;color:var(--dim)}dd{margin:0;font-weight:600}
+.sigs{contain:size;min-height:240px;overflow:auto}
+#skyBars{display:grid;gap:1px}
+#skyBars button{display:grid;grid-template-columns:40px minmax(0,1fr) 24px;gap:8px;align-items:center;min-height:27px;border:0;background:none;color:inherit;border-radius:4px;padding:0 6px;text-align:left;font:13px var(--display);cursor:pointer}
+#skyBars button:hover,#skyBars .on{background:#283038}
+#skyBars i{display:block;height:9px;border-radius:2px;border:1px solid}
+.two{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+.kv{display:flex;justify-content:space-between;gap:16px;padding:7px 0;border-top:1px solid var(--line)}
+.kv:first-child{border-top:0}
+.kv span:first-child{color:var(--dim)}.kv span:last-child{text-align:right;font-weight:600;font-variant-numeric:tabular-nums}
+.sw{display:flex;gap:12px;align-items:flex-start;cursor:pointer;padding:4px 0 10px}
+.sw input{width:20px;height:20px;margin:1px 0 0;accent-color:var(--green)}
+#said{color:#f0b040}
+.old .sky,.old .two{filter:grayscale(1);opacity:.5}
+@media(max-width:1000px){.sky,.two{grid-template-columns:minmax(0,1fr)}.sigs{contain:none}}
+@media(max-width:600px){main{padding:12px}.fix{top:60px}#skyBars button{min-height:40px}}
+</style></head><body>
+__BAR__
+<main id="all">
+ <div class="box" id="msg" role="status" hidden></div>
+ <div class="sky" id="skyBox">
+  <section class="view" aria-label="Sky view">
+   <div class="pic"><canvas id="skyCv" tabindex="0" role="img" aria-label="Satellites above the station, in 3D. Arrow keys turn the view, plus and minus zoom. The list beside it has every satellite."></canvas>
+    <div id="skyViews" role="group" aria-label="View"><button type="button" data-v="dome">Sky dome</button><button type="button" data-v="space">From space</button><button type="button" data-v="flat">Flat</button></div>
+    <div class="fix"><b id="skyFix"></b><span id="skyUse"></span></div>
+    <div class="zoom"><button type="button" id="skyIn" aria-label="Zoom in">+</button><button type="button" id="skyOut" aria-label="Zoom out">&minus;</button></div></div>
+   <div class="ctl"><button class="btn" type="button" id="skyPlay">Replay</button><label class="when"><input type="range" id="skyTm" min="-180" max="0" value="0" step="1" aria-label="Time"><output id="skyTo">Now</output></label></div>
+   <div class="ctl"><span id="skySys"></span><button class="btn" type="button" id="skyPaths">Paths</button><button class="btn" type="button" id="skyBlock">Blocked sky</button><button class="btn" type="button" id="skySpin">Turn slowly</button><button class="btn" type="button" id="skyReset">Reset view</button></div>
+   <p id="skyNote" hidden></p>
+  </section>
+  <aside class="side"><div class="box"><div id="skyWho"></div><dl id="skyKv"></dl></div><div class="box sigs"><h2>Signal strength</h2><div id="skyBars"></div></div></aside>
+ </div>
+ <div class="two">
+  <section class="box"><h2>Receiver</h2><div id="rx"></div></section>
+  <section class="box"><h2>Time server</h2>
+   <label class="sw"><input type="checkbox" id="serve"><span><b>Give the time to my network (NTP)</b><br><span class="dim" id="how"></span></span></label>
+   <div id="said" role="status"></div><div id="clock"></div>
+   <h2 style="margin-top:16px">Devices that asked in the last day</h2><div id="clients"></div></section>
+ </div>
+</main>
+<script>
+// What CommsUnit's sky view (symbols/gps-sky.js, GPL v3) expects to find on the page.
+const UNITS = 'mi', MY = {lat:null, lon:null}, QUIET = () => {};
+const $ = (s, e = document) => e.querySelector(s), $$ = (s, e = document) => [...e.querySelectorAll(s)];
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const compass = d => ['N','NNE','NE','ENE','E','ESE','SE','SSE','S','SSW','SW','WSW','W','WNW','NW','NNW'][Math.round(d / 22.5) % 16];
+const GPSF = {SYS:{G:['GPS', '#69BE28'], R:['GLONASS', '#F0B03C'], E:['Galileo', '#62C6D3'], C:['BeiDou', '#C39BFF'], J:['QZSS', '#FF8FB1'], S:['SBAS', '#A3B5CE']}, mini(){}};
+const api = () => shGet('/gps-sky.json');
+</script>
+<script src="lib/gps-sky.js?v=__VERSION__"></script>
+<script>
+const VIEW = (() => { try { return SKY; } catch (e) { return null; } })();      // null until the Pi has downloaded it
+const grid = (la, lo) => { la += 90; lo += 180; const A = i => String.fromCharCode(65 + i); return A(Math.floor(lo / 20)) + A(Math.floor(la / 10)) + Math.floor(lo % 20 / 2) + Math.floor(la % 10) + A(Math.floor(lo % 2 * 12)).toLowerCase() + A(Math.floor(la % 1 * 24)).toLowerCase(); };
+const kv = rows => rows.filter(Boolean).map(([k, v]) => `<div class="kv"><span>${k}</span><span>${v}</span></div>`).join('');
+const put = (id, h) => { const e = document.getElementById(id); if (e._h !== h) { e._h = h; e.innerHTML = h; } };
+const size = s => { s = Math.abs(s); return s < .001 ? 'under 1 ms' : s < 1 ? Math.round(s * 1000) + ' ms' : s.toFixed(1) + ' s'; };
+const ago = s => s < 90 ? s + ' s ago' : s < 5400 ? Math.round(s / 60) + ' min ago' : Math.round(s / 3600) + ' h ago';
+const WHY = {lost:'The GPS is unplugged. It starts again by itself when you plug it in.', stopped:"The GPS reader isn't running. Restart it from the Status page.", starting:'Looking for the GPS...'};
+let heard = performance.now(), asked = null, busy = false;
+function show(d){
+ const c = d.clock || {}, src = c.source, fixed = d.lat != null;
+ const why = WHY[d.state] || (d.state !== 'ok' ? 'The GPS is plugged in but not working: ' + (d.detail || d.state) + '.' : !d.fix ? 'No fix yet. It can take a few minutes, with a clear view of the sky.' : '');
+ const note = [why, VIEW ? '' : 'The sky view is still downloading. This page reloads when the Pi has it.'].filter(Boolean).join(' ');
+ $('#msg').hidden = !note; $('#msg').textContent = note;
+ put('rx', kv([['Receiver', esc(d.name || 'None found')], ['Type', 'USB, without PPS. Approximate time'], ['Fix', d.fix ? (d.mode === 3 ? '3D' : '2D') + ', ' + d.inUse + ' satellites' : 'None'],
+  fixed && ['Position' + (d.fix ? '' : ' (last good)'), d.lat.toFixed(5) + ', ' + d.lon.toFixed(5)], fixed && ['Grid square', grid(d.lat, d.lon)],
+  d.alt != null && ['Height above sea level', Math.round(d.alt * 3.28084).toLocaleString('en-US') + ' ft'], d.hdop != null && ['Precision (HDOP)', d.hdop.toFixed(1) + (d.hdop <= 2 ? ', good' : d.hdop <= 5 ? ', fair' : ', poor')],
+  d.utc && ['GPS time', new Date(d.utc * 1000).toISOString().slice(11, 19) + ' UTC']]));
+ const box = $('#serve'); if (asked === d.serving) { asked = null; $('#said').textContent = ''; }
+ if (asked === null) box.checked = d.serving; box.disabled = !d.can_switch || asked !== null;
+ $('#how').textContent = d.serving ? 'Set the NTP server on your devices to ' + (d.address || "this Pi's address") + '. Only your local network can use it.' : "Off. Devices on your network can't get the time from this Pi.";
+ put('clock', kv([["Pi's clock goes by", !c.running ? "chrony isn't running" : src === 'net' ? 'Internet time' : src === 'gps' ? 'The GPS' : src === 'local' ? 'Its own clock' : 'Not set yet'],
+  c.running && c.err != null && ['Right to within', size(c.err)], c.stratum && ['Stratum given to devices', c.stratum],
+  ['GPS as backup', d.feeding ? (src === 'gps' ? 'In use now' : 'Ready if the internet goes') : 'Not ready'],
+  ["The GPS's delay", d.late != null ? size(d.late) + ', measured and taken out' : 'Not measured yet, taken as 100 ms']]));
+ put('clients', d.clients && d.clients.length ? kv(d.clients.map(x => [esc(x.ip), ago(x.last)])) : '<span class="dim">None yet.</span>');
+ if (VIEW) { MY.lat = d.lat; MY.lon = d.lon; VIEW.live(d); const p = $('#skyPlay'); p.title = p.title.replace('CommsUnit', 'SkyHarbor'); }
+}
+async function tick(){
+ if (busy || document.hidden) return; busy = true;
+ try { show(await shGet('/gps.json')); heard = performance.now(); } catch (e) {} busy = false;
+ const lost = (performance.now() - heard) / 1000 > SH_LOST; $('#all').classList.toggle('old', lost);
+ if (lost) { $('#msg').hidden = false; $('#msg').textContent = "No contact with the Pi. This is what it said last."; }
+}
+$('#serve').onchange = async e => {
+ const on = e.target.checked; asked = on; e.target.disabled = true; let j = {ok:false, message:'Could not reach the Pi'};
+ try { j = await (await fetch('/gps', {method:'POST', headers:{'Content-Type':'application/json', 'X-SkyHarbor':'restart'}, body:JSON.stringify({serve:on})})).json(); } catch (err) {}
+ $('#said').textContent = j.message; if (!j.ok) { asked = null; return; }
+ setTimeout(() => { if (asked !== null) { asked = null; $('#said').textContent = "That didn't work. Try again."; } }, 20000);
+};
+$('#skyBox').hidden = !VIEW;
+document.addEventListener('visibilitychange', () => { if (!document.hidden) { heard = performance.now(); tick(); } });
+if (!VIEW) setInterval(async () => { try { if ((await fetch('lib/gps-sky.js')).ok) location.reload(); } catch (e) {} }, 15000);
+tick(); setInterval(tick, 1000);
+</script>
+__BAR_JS__
+</body></html>"""
+
+
 # What the QR code from --add-phone opens. It gets the topic only in exchange for the code.
 PHONE_PAGE = r"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
@@ -5775,6 +6196,12 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path.split("?")[0] in ("/radios", "/radios/"):
             body = page(RADIOS_PAGE, "status").encode()
             ctype = "text/html; charset=utf-8"
+        elif self.path.split("?")[0] in ("/gps", "/gps/") and gps_installed():
+            body = page(GPS_PAGE, "gps").encode()
+            ctype = "text/html; charset=utf-8"
+        elif self.path.split("?")[0] in ("/gps.json", "/gps-sky.json") and gps_installed():
+            body = json.dumps(gps_info() if self.path.startswith("/gps.json") else gps_sky()).encode()
+            ctype = "application/json"
         elif self.path.split("?")[0] == "/ports.json":
             body = json.dumps(ports_data()).encode()
             ctype = "application/json"
@@ -5835,7 +6262,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.refused():
             return
         route = self.path.split("?")[0]
-        if route not in ("/restart", "/update", "/radio", "/drones", "/ports", "/alerts", "/phone"):
+        if route not in ("/restart", "/update", "/radio", "/drones", "/ports", "/alerts", "/phone", "/gps"):
             self.send_error(404)
             return
         # Only SkyHarbor's own page can ask: other sites can't send this header without the
@@ -5875,6 +6302,8 @@ class Handler(BaseHTTPRequestHandler):
                     code, msg = request_port(req["port"], req["on"], str(req.get("id") or ""))
                 else:
                     code, msg = 400, "Unknown request"
+            elif route == "/gps":
+                code, msg = request_time(req["serve"]) if isinstance(req.get("serve"), bool) else (400, "Unknown request")
             elif route == "/drones":
                 if req.get("action") == "flash":
                     code, msg = request_drone_flash(str(req.get("port")))
@@ -5977,6 +6406,12 @@ if __name__ == "__main__":
         sys.exit(0)
     if "--setup-drones" in sys.argv:
         setup_drones()
+        sys.exit(0)
+    if "--setup-gps" in sys.argv:
+        setup_gps((sys.argv[sys.argv.index("--setup-gps") + 1:] or [""])[0])
+        sys.exit(0)
+    if "--remove-gps" in sys.argv:
+        remove_gps()
         sys.exit(0)
     if "--restart-helper" in sys.argv:
         restart_helper()

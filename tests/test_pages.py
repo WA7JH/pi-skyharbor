@@ -106,6 +106,36 @@ class Pages(unittest.TestCase):
     def color(self, selector):
         return self.page.evaluate("s => getComputedStyle(document.querySelector(s)).borderTopColor", selector)
 
+    def test_gps_page(self):
+        sat = lambda n, el, az, db, use: {"s": "G", "n": n, "el": el, "az": az, "db": db, "use": use}
+        info = {"at": 1, "state": "ok", "detail": "", "name": "u-blox 7", "fix": True, "mode": 3, "inUse": 1, "lat": 47.568, "lon": -122.632, "alt": 52.0,
+                "hdop": 1.4, "spd": 0, "crs": 0, "utc": 1798605600, "sats": [sat(18, 71, 292, 31, True), sat(10, 8, 240, 0, False)], "feeding": True, "late": None,
+                "clock": {"running": True, "source": "gps", "stratum": 1, "err": 0.11}, "clients": [{"ip": "192.168.1.20", "asked": 3, "last": 40}],
+                "serving": True, "can_switch": True, "address": "192.168.1.5"}
+        asked = []
+
+        def switch(on):
+            asked.append(on)
+            info["serving"] = on
+            return 200, "Turning it off..."
+        with open(os.path.join(os.path.dirname(os.path.abspath(s.__file__)), "symbols", "gps-sky.js"), "rb") as f:
+            files = {"gps-sky.js": f.read()}
+        with mock.patch.object(s, "gps_installed", lambda: True), mock.patch.object(s, "gps_info", lambda: info), mock.patch.object(s, "request_time", switch), \
+                mock.patch.object(s, "gps_sky", lambda: {"now": 1, "mins": 0, "known": 0, "shots": [], "blocked": []}):
+            self.open("/gps")                                    # before the sky view has been downloaded
+            self.page.wait_for_function("document.querySelector('#rx .kv')")
+            self.assertFalse(self.page.is_visible("#skyCv"))
+            with mock.patch.dict(s._symbols, files):
+                self.open("/gps")
+                self.page.wait_for_function("SKY.drawn > 2 && document.querySelectorAll('#skyBars [data-sat]').length === 2")
+                self.assertEqual(self.page.inner_text("#skyFix"), "3D fix")
+                self.assertIn("CN87qn", self.page.inner_text("#rx"))
+                self.assertIn("192.168.1.20", self.page.inner_text("#clients"))
+                self.page.click("#serve")
+                self.page.wait_for_function("document.querySelector('#how').textContent.startsWith('Off')")
+                self.assertEqual(asked, [False])
+                self.assertFalse(self.page.is_checked("#serve"))
+
     def test_status_page_when_the_pi_stops_answering(self):
         self.open("/status")
         green = self.color(".card"), self.color(".chip")

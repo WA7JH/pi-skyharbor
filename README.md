@@ -97,6 +97,7 @@ Feeding usually gets you perks such as a free FlightAware Enterprise account and
 |---|---|
 | **SkyHarbor map**: aircraft (1090 and UAT 978) and ships together | `http://PI/` (or `http://PI:8095`) |
 | **SkyHarbor status**: each radio, every page below, your networks, Restart buttons | `http://PI:8095/status` |
+| GPS sky view and time server, if you've added a GPS | `http://PI:8095/gps` |
 | Aircraft map (SkyAware) | `http://PI/skyaware/` |
 | Flightradar24 feeder status | `http://PI:8754` |
 | Ship map | `http://PI:8100` |
@@ -175,6 +176,26 @@ Good to know:
 - **It isn't verified:** what you see is what the drone says about itself.
 - **Pilot positions are hidden** unless you turn on **Show pilot positions** on the Drones card. Anyone who can open the page can then see them.
 - Plug in only one ESP32-S3. With two, SkyHarbor won't guess which is the receiver.
+
+### Optional: GPS and a time server (NTP)
+
+With a USB GPS receiver, SkyHarbor shows the satellites overhead in 3D and can give your local network the time, even when the internet is down.
+
+1. Plug in the GPS where its antenna has a clear view of the sky.
+2. `sudo python3 /opt/sdr-status/sdr_status.py --setup-gps`
+3. Open **GPS** in the bar (`http://PI:8095/gps`). The first fix can take a few minutes.
+4. To use the time, set the NTP server on your devices to the Pi's address.
+
+Good to know:
+
+- **How accurate:** treat a USB GPS as good to about a tenth of a second, because USB doesn't carry the GPS's precise pulse (PPS). Internet time is better, so the Pi goes by that while it's there, and by the GPS when it isn't. The page says which. A GPS with PPS wired to the Pi isn't supported yet.
+- **Don't rely on it for 911 dispatch, logging or other critical systems.** Those need a proper master clock.
+- **Only your local network can use it** (private addresses such as 192.168.x.x). Turn it off on the GPS page. Don't forward port 123 to the Pi.
+- **Which GPS:** one that says it's a GPS, such as a u-blox, is found by itself. For any other, setup lists the USB serial devices and asks. **Only choose one you're sure of:** opening the wrong one can reset a mesh radio or key a transmitter.
+- **Blocked sky** marks where satellites are hardly heard, often a building, trees or a hill. It takes an hour or more, and helps you pick a spot for an antenna.
+- **Unplugged, or USB power switched off by the watchdog?** It starts again by itself.
+- Setup installs `chrony` in place of the Pi's usual time program. `sudo python3 /opt/sdr-status/sdr_status.py --remove-gps` undoes the rest and leaves chrony keeping the clock right from the internet.
+- **It doesn't change your feeds.** Your station's location and MLAT stay as you set them.
 
 ### Updates
 
@@ -264,4 +285,4 @@ The SkyHarbor logo's letters are drawn from [Space Grotesk](https://github.com/f
 
 Pi SkyHarbor Feeder is an independent hobby project. It isn't affiliated with Phoenix Sky Harbor International Airport or with any of the tracking networks above.
 
-Imagined by WA7JH · Built by Claude. MIT license, except the drone receiver's firmware in `firmware/` and the map symbols in `symbols/`, which are GPL v3. The APRS symbol images are the [aprs.fi symbol set](https://github.com/hessu/aprs-symbols) by Heikki Hannikainen, OH7LZB, with their own terms.
+Imagined by WA7JH · Built by Claude. MIT license, except the drone receiver's firmware in `firmware/` and the map symbols and sky view in `symbols/`, which are GPL v3. The APRS symbol images are the [aprs.fi symbol set](https://github.com/hessu/aprs-symbols) by Heikki Hannikainen, OH7LZB, with their own terms.

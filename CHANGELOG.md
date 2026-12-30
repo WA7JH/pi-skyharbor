@@ -2,6 +2,17 @@
 
 All notable changes to Pi SkyHarbor Feeder (formerly pi-sdr-feeder). Newest first.
 
+## 2.16.0 — 2026-12-29
+
+**Add a USB GPS (optional)**
+
+- **A GPS page with CommsUnit's 3D sky view:** Sky dome, From space and Flat, signal strength, Replay, Paths and Blocked sky, plus your position, grid square and height.
+- **A time server (NTP) for your local network.** The Pi goes by internet time while there is any and by the GPS when there isn't. The page shows which, how accurate it is and which devices have asked, and has a switch to turn it off.
+- **USB only for now, so the GPS's time is approximate:** treat it as good to about a tenth of a second. SkyHarbor measures the receiver's delay against internet time and takes it out.
+- **Phone alerts** if a GPS that was working is unplugged, stops, or has no fix for 30 minutes.
+- **To add it:** `sudo python3 /opt/sdr-status/sdr_status.py --setup-gps`. To undo it: `--remove-gps`. Without it, nothing changes on your Pi except one small file it downloads for the sky view.
+- Tested with a pretend GPS, the real chrony time program and Chrome on a PC. Not tested on a real Pi or with a real GPS, and the setup command was only tested with pretend system commands. Try it first on a Pi you can reach.
+
 ## 2.15.0 — 2026-12-25
 
 - **126 new APRS symbols on the map,** drawn by CommsUnit 3.67.0 in the same style as the aircraft and ships: buildings, services, weather, signs and more. Symbols without a new drawing look as before.
