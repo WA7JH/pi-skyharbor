@@ -2,6 +2,15 @@
 
 All notable changes to Pi SkyHarbor Feeder (formerly pi-sdr-feeder). Newest first.
 
+## 2.16.2 — 2026-12-31
+
+**The Pi's logs no longer fill a small log space**
+
+- **SkyHarbor let the system journal grow to 200 MB,** even on a Pi that keeps its logs in a 50 MB space in memory. That could fill up, and other programs then couldn't write their logs. The limit is now a third of the space there is, up to 200 MB.
+- **A warning at the top of the Status page** when the log space or the Pi's card is nearly full.
+- **Less noise:** the watchdog runs every minute, and the system log no longer records each start and finish. What it finds is still logged.
+- Tested with simulated disks and the page in Chrome, not on a real Pi.
+
 ## 2.16.1 — 2026-12-29
 
 **The watchdog leaves a powered hub's other radios alone**

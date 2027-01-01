@@ -106,6 +106,15 @@ class Pages(unittest.TestCase):
     def color(self, selector):
         return self.page.evaluate("s => getComputedStyle(document.querySelector(s)).borderTopColor", selector)
 
+    def test_space_warning(self):
+        self.open("/status")
+        self.page.wait_for_selector("#cards .card")
+        self.assertEqual(self.page.inner_text("#space"), "")
+        with mock.patch.object(s, "status", lambda: dict(STATUS, space=["The log space is nearly full <b>"])):
+            self.open("/status")
+            self.page.wait_for_selector("#space div")
+            self.assertEqual(self.page.inner_text("#space"), "The log space is nearly full <b>")
+
     def test_gps_page(self):
         sat = lambda n, el, az, db, use: {"s": "G", "n": n, "el": el, "az": az, "db": db, "use": use}
         info = {"at": 1, "state": "ok", "detail": "", "name": "u-blox 7", "fix": True, "mode": 3, "inUse": 1, "lat": 47.568, "lon": -122.632, "alt": 52.0,

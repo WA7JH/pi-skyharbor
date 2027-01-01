@@ -257,6 +257,7 @@ Running the installer again is safe. It offers your previous answers as defaults
 | Amber "no signal" for aircraft | Check the antenna connection. Aircraft are almost always in range, so this usually means a cable or antenna problem. |
 | Amber "no signal" for ships | Normal if you're far from water or it's quiet. AIS traffic comes in bursts. |
 | "Unknown name for this Pi" | SkyHarbor answers only to the Pi's IP address and home network names such as `raspberrypi.local`, so web sites can't use it through your browser. Use the IP address, or add your own name on a line of its own to `/etc/skyharbor/hosts`. |
+| "Log space is nearly full" on the Status page, or `No space left on device` for a file in `/var/log` | Some Pis keep `/var/log` in a small space in memory. See what's using it with `sudo du -ah /var/log \| sort -h \| tail`. `sudo journalctl --rotate` and then `sudo journalctl --vacuum-size=10M` clear old system logs. Rotated logs, with names that end in `.1` or `.gz`, can be deleted too. |
 | Something else | The full install log is in `/var/log/pi-sdr-feeder.log`. Check a service with `systemctl status dump1090-fa` (or `fr24feed`, `piaware`, `adsbexchange-feed`, `ais-catcher`, `sdr-status`). |
 
 ## Report a problem or ask for a feature

@@ -1143,6 +1143,51 @@ for _name in [n for n in dir(Hub) if n.startswith("test_")]:
     setattr(PoweredHubWatchdog, _name, None)
 
 
+class Space(unittest.TestCase):
+    """Free space on the card and for the logs."""
+
+    def on(self, card, logs, same=False):
+        """card and logs: (MB in all, MB free)."""
+        disk = lambda mb: mock.Mock(f_frsize=1000, f_blocks=mb[0] * 1000, f_bavail=mb[1] * 1000)
+        return mock.patch.multiple(s.os, statvfs=lambda p: disk(logs if p == s.LOG_DIR else card),
+                                   stat=lambda p: mock.Mock(st_dev=2 if p == s.LOG_DIR and not same else 1))
+
+    def test_journal_limit_fits_the_log_space(self):
+        for mb, want in ((50, 16), (59000, 200), (10, 8), (300, 100)):
+            with self.on((59000, 50000), (mb, 0)):
+                self.assertEqual(s.journal_limit(), want)
+
+    def test_warnings(self):
+        with self.on((59000, 50000), (50, 44)):
+            self.assertEqual(s.space_warnings(), [])
+        with self.on((59000, 50000), (50, 0)):
+            self.assertIn("0 MB free of 50 MB", s.space_warnings()[0])
+        with self.on((59000, 500), (59000, 500), same=True):        # the logs are on the card: say it once
+            self.assertEqual(len(s.space_warnings()), 1)
+            self.assertIn("0.5 GB free of 59 GB", s.space_warnings()[0])
+
+    def test_setup_writes_the_limit(self):
+        wrote = {}
+
+        class File(io.StringIO):
+            def close(self):
+                wrote[self.path] = self.getvalue()
+
+        def fake_open(path, mode="r", **_):
+            if "w" not in mode:
+                raise OSError
+            f = File()
+            f.path = path
+            return f
+        with self.on((59000, 50000), (50, 0)), mock.patch("builtins.open", fake_open), mock.patch("builtins.print"), \
+                mock.patch.multiple(s.os, geteuid=lambda: 0, makedirs=mock.DEFAULT, chmod=mock.DEFAULT), \
+                mock.patch.object(s.os.path, "exists", return_value=True), mock.patch.object(s.shutil, "which", return_value="x"), \
+                mock.patch.multiple(s, drones_installed=lambda: False, gps_installed=lambda: False), mock.patch.object(s.subprocess, "run") as run:
+            s.setup()
+        self.assertEqual(wrote[s.JOURNAL_CONF], "[Journal]\nStorage=persistent\nSystemMaxUse=16M\n")
+        self.assertIn(["journalctl", "--rotate"], [c.args[0] for c in run.call_args_list])
+
+
 class UsbNetwork(UsbBench):
     """The watchdog must not cut the Pi off by switching USB power."""
 

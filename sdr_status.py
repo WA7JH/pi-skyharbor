@@ -41,7 +41,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = 8095
-VERSION = "2.16.1"
+VERSION = "2.16.2"
 
 # One entry per dongle, matched by the serial number written to its EEPROM.
 # The installer writes /opt/sdr-status/dongles.json; these are the defaults.
@@ -861,7 +861,7 @@ def status():
     others = [{"serial": u["eff"] or "(none)", "usb_port": u["usb_port"], "product": u["product"]}
               for u in listed if u["eff"] not in known]
     return {"host": socket.gethostname(), "time": time.strftime("%H:%M:%S"), "version": VERSION,
-            "dongles": cards, "others": others, "shared": shared_serials(listed), "drones": drone_card(), "gps": gps_card(),
+            "dongles": cards, "others": others, "shared": shared_serials(listed), "drones": drone_card(), "gps": gps_card(), "space": space_warnings(),
             "can_restart": restart_ready(), "restartable": restart_labels(),
             "update": _upd["latest"] if update_available() else None}
 
@@ -1802,6 +1802,38 @@ def wd_num(c, key):
         return int(float(c.get(key, "")))
     except ValueError:
         return int(WATCHDOG_DEFAULTS[key])
+
+
+LOG_DIR = "/var/log"
+JOURNAL_CONF = "/etc/systemd/journald.conf.d/skyharbor-persistent.conf"
+JOURNAL_MAX = 200                # MB
+
+
+def journal_limit():
+    """MB the system journal may use: a third of the space that holds the logs, up to JOURNAL_MAX. Some Pis
+    keep /var/log in memory, in as little as 50 MB, and share it with every other program's logs."""
+    try:
+        v = os.statvfs(LOG_DIR)
+        return max(8, min(JOURNAL_MAX, v.f_blocks * v.f_frsize // 3000000))
+    except OSError:
+        return JOURNAL_MAX
+
+
+def space_warnings():
+    """For the Status page: what's wrong with the Pi's free space, if anything."""
+    out = []
+    try:
+        card, logs = os.statvfs("/"), os.statvfs(LOG_DIR)
+        size, free = card.f_blocks * card.f_frsize, card.f_bavail * card.f_frsize
+        if free < min(1e9, size * 0.05):
+            out.append("The Pi's card is nearly full: %.1f GB free of %.0f GB. Updates and settings can fail until you free some space." % (free / 1e9, size / 1e9))
+        size, free = logs.f_blocks * logs.f_frsize, logs.f_bavail * logs.f_frsize
+        if os.stat(LOG_DIR).st_dev != os.stat("/").st_dev and size and free < size * 0.1:
+            out.append("The Pi's log space (/var/log) is nearly full: %.0f MB free of %.0f MB. New log entries can be lost. "
+                       "The README's troubleshooting table says what to do." % (free / 1e6, size / 1e6))
+    except OSError:
+        pass
+    return out
 
 
 def pi_health():
@@ -3840,6 +3872,9 @@ After=sdr-status.service
 Type=oneshot
 TimeoutStartSec=600
 ExecStart=/usr/bin/python3 /opt/sdr-status/sdr_status.py --watchdog
+# It runs every minute: leave each start and finish out of the system log, but keep what it prints.
+SyslogLevel=notice
+LogLevelMax=notice
 """,
     "/etc/systemd/system/skyharbor-watchdog.timer": """[Unit]
 Description=Run the SkyHarbor watchdog every minute
@@ -3867,7 +3902,8 @@ ExecStart=/usr/bin/python3 /opt/sdr-status/sdr_status.py --apply-ports
 WantedBy=multi-user.target
 """,
     # Keep the system log across reboots, so what happened before a reboot can still be read.
-    "/etc/systemd/journald.conf.d/skyharbor-persistent.conf": "[Journal]\nStorage=persistent\nSystemMaxUse=200M\n",
+    # setup() fills in the limit from journal_limit().
+    JOURNAL_CONF: "[Journal]\nStorage=persistent\nSystemMaxUse=%dM\n",
     # Hardware watchdog: the Pi reboots itself if it locks up completely (after the next reboot).
     "/etc/systemd/system.conf.d/skyharbor-hw-watchdog.conf": "[Manager]\nRuntimeWatchdogSec=15s\n",
     # Stop Linux's TV-tuner driver grabbing the radios at boot (takes effect after a reboot).
@@ -3884,6 +3920,8 @@ def setup():
     if os.geteuid() != 0:
         raise SystemExit("Run it as root:  sudo python3 /opt/sdr-status/sdr_status.py --setup")
     files = dict(SETUP_FILES)
+    limit = journal_limit()
+    files[JOURNAL_CONF] %= limit
     try:
         import grp
         grp.getgrnam("aiscatcher")
@@ -3919,6 +3957,8 @@ def setup():
     subprocess.run(["systemctl", "enable", "--now", "skyharbor-watchdog.timer"], check=False)
     subprocess.run(["systemctl", "enable", "skyharbor-ports.service"], check=False)
     subprocess.run(["systemctl", "restart", "systemd-journald"], check=False)
+    if limit < JOURNAL_MAX:              # start a new file, so a journal that's over the limit is trimmed now
+        subprocess.run(["journalctl", "--rotate"], check=False)
     # uhubctl switches USB power; install it in the background so setup doesn't wait on apt.
     if not shutil.which("uhubctl"):
         subprocess.run(["systemd-run", "--no-block", "--unit", "skyharbor-uhubctl-install",
@@ -4875,6 +4915,7 @@ body{margin:0;background:var(--bg);color:var(--txt);
 font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
 __BAR_CSS__
 h2{font-size:13px;text-transform:uppercase;letter-spacing:1px;color:var(--dim);margin:22px 16px 8px;font-weight:600}
+#space div{margin:12px;padding:12px 16px;border:1px solid var(--amber);border-radius:10px;background:#2a2616}
 #cards{padding:0 12px;display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(300px,1fr))}
 .card{background:var(--card);border-radius:12px;overflow:hidden;border:2px solid transparent;scroll-margin-top:12px}
 .card.green{border-color:var(--green)}.card.amber{border-color:var(--amber)}.card.red{border-color:var(--red)}
@@ -4983,6 +5024,7 @@ footer{padding:22px 16px 20px;color:var(--dim);font-size:12px}
 </style></head><body>
 __BAR__
 <div id="err" role="status"></div>
+<div id="space" role="status"></div>
 <h2 style="display:flex;justify-content:space-between;align-items:baseline;gap:12px">Radios <a href="/radios" style="text-transform:none;letter-spacing:0;font-size:14px;color:var(--link);text-decoration:none">Radio setup &rsaquo;</a></h2>
 <main id="cards"></main>
 <div id="others"></div>
@@ -5032,6 +5074,7 @@ function renderStatus(){
  labels = j.restartable || {};
  window.shBar(j);
  document.getElementById('rshelp').hidden = j.can_restart;
+ const sp = (j.space || []).map(x => `<div>${esc(x)}</div>`).join(''), sb = document.getElementById('space'); if (sb._h !== sp) { sb._h = sp; sb.innerHTML = sp; }
  document.getElementById('cards').innerHTML = j.dongles.map(d=>{
   let extra='';
   if(d.uplinks_per_min!==undefined) extra+=`<div class="row"><span>Ground stations (last min)</span><span>${d.uplinks_per_min} msgs</span></div><div class="row"><span>Aircraft msgs (last min)</span><span>${d.downlinks_per_min} msgs</span></div>`;
