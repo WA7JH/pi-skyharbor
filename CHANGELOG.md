@@ -2,6 +2,12 @@
 
 All notable changes to Pi SkyHarbor Feeder (formerly pi-sdr-feeder). Newest first.
 
+## 2.16.3 — 2026-12-31
+
+- **The USB ports picture shows a GPS as "GPS",** with its satellites in use or "No fix". It said "Device".
+- **Turning off some other USB device no longer pauses the GPS's phone alerts.** Turning off the GPS's own socket, or its hub, still does.
+- Tested with a simulated hub and GPS, not on a real Pi.
+
 ## 2.16.2 — 2026-12-31
 
 **The Pi's logs no longer fill a small log space**

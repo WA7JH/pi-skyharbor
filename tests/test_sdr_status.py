@@ -815,6 +815,30 @@ class Hub(UsbBench):
             self.assertEqual((h["port"], [x["pic"] for x in h["sockets"] if x["used"]]), (n, ["ADS-B", "AIS"]))
             self.assertEqual(s.ports_data()["ports"][n - 1]["pic"], "Hub")
 
+    def test_a_gps_is_shown_as_one(self):
+        self.device("1-1.2.1.2", idVendor="1546", idProduct="01a7", bDeviceClass="02", product="u-blox 7 - GPS/GNSS Receiver")
+        socket = lambda n: [self.hub()["sockets"][n - 1][k] for k in ("pic", "text", "kind")]
+        self.assertEqual(socket(2), ["GPS", "Connected", "other"])                    # plugged in, not set up
+        card = {"state": "green", "label": "FIX", "in_use": 6, "port": ""}
+        with mock.patch.object(s, "gps_card", lambda: card):
+            self.assertEqual(socket(2), ["GPS", "6 satellites", "ok"])
+            card.update(state="amber", label="NO FIX YET")
+            self.assertEqual(socket(2), ["GPS", "No fix", "bad"])
+            self.device("1-1.2.3", idVendor="10c4", idProduct="ea60", bDeviceClass="00", product="CP2102 USB to UART")
+            self.assertEqual(socket(6)[0], "Device")                                  # it could be anything
+            self.put("1-1.2.3:1.0/ttyUSB7/port_number", "0")
+            card["port"] = "/dev/ttyUSB7"                                             # the one SkyHarbor was told to read
+            self.assertEqual(socket(6)[0], "GPS")
+
+    def test_only_turning_the_gps_off_pauses_its_alerts(self):
+        self.device("1-1.2.1.2", idVendor="1546", idProduct="01a7", bDeviceClass="02", product="u-blox 7")
+        self.device("1-1.2.3", idVendor="1", idProduct="2", bDeviceClass="00", product="Lamp")
+        self.on_hub.update({".3": "x", ".1.2": "y"})
+        self.assertTrue(self.off("1-1.2.3")[0])
+        self.assertFalse(s.gps_is_off())
+        self.assertTrue(self.off("1-1.2.1.2")[0])
+        self.assertTrue(s.gps_is_off())
+
     def test_a_socket_off_and_on(self):
         self.assertEqual(self.off("1-1.2.1.1"), (True, "Hub socket 1's data is off."))
         self.assertEqual((self.socket_switch("1-1.2.1.1"), self.socket_switch("1-1.2.2"), self.switch(2)), ("1", "0", "0"))

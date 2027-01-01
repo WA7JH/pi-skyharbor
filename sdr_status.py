@@ -41,7 +41,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = 8095
-VERSION = "2.16.2"
+VERSION = "2.16.3"
 
 # One entry per dongle, matched by the serial number written to its EEPROM.
 # The installer writes /opt/sdr-status/dongles.json; these are the defaults.
@@ -593,7 +593,7 @@ def gps_card():
         state, label = "amber", "NO FIX YET"
     clock = d.get("clock") or {}
     return {"state": state, "label": label, "detail": d.get("detail") or "", "in_use": d.get("inUse") or 0, "in_view": len(d.get("sats") or []),
-            "mode": d.get("mode") or 0, "name": d.get("name") or "", "source": clock.get("source") or "none", "serving": d["serving"],
+            "mode": d.get("mode") or 0, "name": d.get("name") or "", "port": d.get("port") or "", "source": clock.get("source") or "none", "serving": d["serving"],
             "clients": len(d.get("clients") or [])}
 
 
@@ -2405,6 +2405,15 @@ def describe_port(n, radios, connected=()):
     return describe_devices(port_devices(n), radios, n in connected)
 
 
+def is_gps(dev, card=None):
+    """True if this USB device is a GPS: the one SkyHarbor reads, or one that says it's a GPS."""
+    path = os.path.join(USB_DEVICES, dev)
+    if read(path + "/idVendor") == "1546" or re.search(r"\b(gps|gnss|u-?blox)\b", read(path + "/product"), re.I):      # 1546 is u-blox
+        return True
+    tty = os.path.basename(os.path.realpath(card["port"])) if card and card.get("port") else ""
+    return bool(tty and (glob.glob("%s:*/%s" % (path, tty)) or glob.glob("%s:*/tty/%s" % (path, tty))))
+
+
 def describe_devices(devs, radios, connected=False):
     """describe_port() for any list of USB devices, the one plugged straight in first."""
     if not devs:
@@ -2438,6 +2447,12 @@ def describe_devices(devs, radios, connected=False):
         out.update(name="Drone receiver" if drone else "ESP32-S3 board", pic="Drones" if drone else "ESP32",
                    warn="Drones will stop until you turn this port back on." if drone
                         else "This board will disconnect until you turn this port back on.")
+    elif is_gps(first, gps_card()):
+        gps = gps_card()
+        out.update(name="GPS receiver", pic="GPS", warn="The GPS and its time will stop until you turn this port back on." if gps
+                   else "The GPS will disconnect until you turn this port back on.")
+        if gps and gps["label"] in ("FIX", "NO FIX YET"):
+            out.update(kind="ok" if gps["state"] == "green" else "bad", text="%d satellites" % gps["in_use"] if gps["state"] == "green" else "No fix")
     else:
         name = read(path + "/product")[:40] or "USB device"
         out.update(name=name, pic="Device", warn="%s will disconnect until you turn this port back on." % name)
@@ -3500,7 +3515,7 @@ GPS_NO_FIX = 30               # checks (minutes) without a fix before the alert
 
 def gps_is_off():
     """True if the GPS's port, or the hub it may be on, was turned off from the page."""
-    return bool(load_power()) or any(p.get("pic") in ("Device", "Hub") for p in list(load_ports_off().values()) + load_sockets_off())
+    return bool(load_power()) or any(p.get("pic") in ("GPS", "Hub") for p in list(load_ports_off().values()) + load_sockets_off())
 
 
 def watch_gps(st, card, warn, good):
