@@ -2,6 +2,11 @@
 
 All notable changes to Pi SkyHarbor Feeder (formerly pi-sdr-feeder). Newest first.
 
+## 2.16.4 — 2026-12-31
+
+- **Ships on the map fade after 10 minutes without a message,** so an old position doesn't look current. They return to full brightness when heard again, and still come off the map after 30 minutes. Buoys and base stations don't fade.
+- Tested with simulated ships in Chrome, not on a real Pi.
+
 ## 2.16.3 — 2026-12-31
 
 - **The USB ports picture shows a GPS as "GPS",** with its satellites in use or "No fix". It said "Device".

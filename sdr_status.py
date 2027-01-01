@@ -41,7 +41,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = 8095
-VERSION = "2.16.3"
+VERSION = "2.16.4"
 
 # One entry per dongle, matched by the serial number written to its EEPROM.
 # The installer writes /opt/sdr-status/dongles.json; these are the defaults.
@@ -5715,6 +5715,7 @@ function upsert(key, layer, ll, ic, popup) {
   m._look = look(ic); m._seen = true;
   if (ic._lamp) LAMPS.add(m.getElement() && m.getElement().querySelector('.lamp'), ic._lamp, key);
 }
+const SHIP_FADE = 600;         // seconds without a message before a ship fades. AIS-catcher drops it after 30 minutes.
 let centred = __CENTRED__, home = null;
 function render(j) {
   last = j;
@@ -5747,6 +5748,7 @@ function render(j) {
     const rot = moving ? (s.cog ?? s.heading ?? 0) : 0;
     upsert('s' + s.mmsi, s.fixed ? layers.fixed : layers.ship, [s.lat, s.lon],
       SYM && s.kind !== 'Base station' ? (s.fixed ? buoyIcon : shipIcon)('s' + s.mmsi, s) : icon(shape, s.fixed ? '#b48cff' : '#2fc4a8', rot, s.name || (s.fixed ? '' : String(s.mmsi))), shipPopup(s));
+    markers['s' + s.mmsi].setOpacity(!s.fixed && s.age > SHIP_FADE ? .45 : 1);
   }
   document.getElementById('laprs').hidden = !j.aprs_on;
   let naprs = 0;

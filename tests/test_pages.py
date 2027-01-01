@@ -228,6 +228,36 @@ class Pages(unittest.TestCase):
                 self.assertIn(">F</text>", html("OVERLAY"))
                 self.assertIn("sym0.png", html("OTHER"))                              # no icon of its own: the standard symbol
 
+    def test_ships_fade_when_not_heard(self):
+        folder = os.path.join(os.path.dirname(os.path.abspath(s.__file__)), "symbols")
+        files = {}
+        for n in s.SYMBOLS:
+            with open(os.path.join(folder, n), "rb") as f:
+                files[n] = f.read()
+        js = real_leaflet()
+        self.page.route("**/lib/leaflet.js", lambda r: r.fulfill(body=js, content_type="application/javascript"))
+        self.page.route("**/tiles/**", lambda r: r.abort())
+        ship = lambda mmsi, age, kind="Cargo", sog=12.0: {
+            "mmsi": mmsi, "lat": 47.6, "lon": -122.6, "heading": 90, "cog": 90, "sog": sog, "status": "", "age": age, "name": "", "callsign": "",
+            "dest": "", "kind": kind, "type": 70, "nav": 0, "len": 100, "aid": None}
+        for symbols in (files, {}):                    # CommsUnit's drawings, and the plain ones used without them
+            with self.subTest(symbols=bool(symbols)), mock.patch.dict(s._symbols, symbols, clear=True):
+                if not symbols:
+                    self.page.route("**/mapdraw.js*", lambda r: r.abort())
+                data = dict(MAP, ships=[ship(1, 600), ship(2, 601), ship(3, None), ship(4, 1740, "Aid to navigation"), ship(5, 1740, "Base station")])
+                with mock.patch.object(s, "map_data", lambda: data):
+                    self.open("/")
+                    self.page.wait_for_function("Object.keys(markers).length === 6")
+                    self.assertEqual(self.page.evaluate("typeof SYM !== 'undefined' && !!SYM"), bool(symbols))
+                    self.assertEqual(self.page.evaluate("[1, 2, 3, 4, 5].map(i => markers['s' + i].options.opacity)"), [1, .45, 1, 1, 1])
+                    shown = lambda i: float(self.page.evaluate("i => getComputedStyle(markers['s' + i].getElement()).opacity", i))
+                    self.assertEqual([shown(1), shown(2)], [1, .45])
+                    draw = "([j, ships]) => render(Object.assign({}, j, {ships}))"
+                    self.page.evaluate(draw, [data, [ship(2, 700, sog=0)]])       # a new icon stays faded
+                    self.assertEqual(shown(2), .45)
+                    self.page.evaluate(draw, [data, [ship(2, 3)]])                # heard again
+                    self.assertEqual(shown(2), 1)
+
     def test_radio_setup_lists_an_idle_stick(self):
         def job(id, short, port):
             return {"id": id, "title": short, "short": short, "serial": id, "service": "svc-" + id, "configured": bool(port),
