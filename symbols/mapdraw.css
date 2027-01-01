@@ -53,8 +53,13 @@
 .acico.shico > path{animation:none}
 .acico.shico.sar > path:first-child{animation:ac-cg 1.2s ease-in-out infinite}
 .acico.shico.law > path:first-child{animation:ac-law 1.2s ease-in-out infinite}
+.acico.shico.fire > path.hull{animation:ac-fire 1.2s ease-in-out infinite}
+/* 3.79.0: the light bars on law and fire boats: two flashes on one side, then two on the other */
+.acico .sbar{opacity:0;animation:sh-bar-a 1.5s steps(1,end) infinite}
+.acico .sbar.b{animation-name:sh-bar-b}
 .acico .hb{animation:sh-hb 1s steps(1,end) infinite}
-@media (prefers-reduced-motion: reduce){.acico.shico > path:first-child{animation:none}}
+.acico .wake{animation:sh-wake .6s linear infinite}
+@media (prefers-reduced-motion: reduce){.acico.shico > path,.acico .wake,.acico .sbar{animation:none !important}}
 .acico{overflow:visible}
 .acico .rotor .blade{transform-box:view-box;animation:rotor-spin .5s linear infinite}
 .acico .rotor .blade.rev{animation-direction:reverse}
@@ -92,10 +97,11 @@
 .aprs.me .medot{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);border-radius:50%;background:#62C6D3;border:3px solid #E4ECF0;box-sizing:border-box}
 #mapBox.nolabels .aprs.me .lab{display:none}
 .aprs.stale{opacity:.45}
-.fhead .st{font-size:12.5px;color:var(--muted)}
+.fhead .st{font-size:13px;color:var(--muted)}
+.fper .fb{grid-column:1/-1;display:flex;gap:6px;flex-wrap:wrap}
 .wxlist .st{display:flex;flex-direction:column;gap:2px}
 .wxlist .st .c{font-family:var(--mono);font-weight:600}
-.wxlist .st .p{font-size:12px;font-weight:400;color:var(--muted);max-width:220px;overflow:hidden;text-overflow:ellipsis}
+.wxlist .st .p{font-size:13px;font-weight:400;color:var(--muted);max-width:220px;overflow:hidden;text-overflow:ellipsis}
 @keyframes ac-camp{0%,100%{transform:none}25%{transform:scale(.9,1.12) skewX(-4deg)}50%{transform:scale(1.06,.9)}75%{transform:scale(.94,1.08) skewX(5deg)}}
 @keyframes ac-campglow{50%{opacity:.18}}
 @keyframes tw-red{0%,30%{opacity:1}31%,100%{opacity:.06}}
@@ -107,7 +113,10 @@
 @keyframes ac-fire{0%,100%{fill:#E5484D}50%{fill:#F5A623}}
 @keyframes ac-med{0%,100%{fill:#3B82F6}50%{fill:#FFFFFF}}
 @keyframes sh-sar{0%,100%{fill:#F97316}50%{fill:#FFFFFF}}
+@keyframes sh-bar-a{0%{opacity:1}10%{opacity:0}20%{opacity:1}30%,100%{opacity:0}}
+@keyframes sh-bar-b{0%{opacity:0}50%{opacity:1}60%{opacity:0}70%{opacity:1}80%,100%{opacity:0}}
 @keyframes sh-hb{0%{opacity:1}50%{opacity:.06}}
+@keyframes sh-wake{to{stroke-dashoffset:-3}}
 @keyframes rotor-spin{to{transform:rotate(360deg)}}
 @keyframes ac-wigwag{0%{opacity:1}50%{opacity:.08}}
 @keyframes ac-strobe{0%,6%{opacity:1}6.1%,11%{opacity:0}11.1%,17%{opacity:1}17.1%,100%{opacity:0}}

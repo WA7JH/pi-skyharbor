@@ -228,6 +228,31 @@ class Pages(unittest.TestCase):
                 self.assertIn(">F</text>", html("OVERLAY"))
                 self.assertIn("sym0.png", html("OTHER"))                              # no icon of its own: the standard symbol
 
+    def test_ships_on_the_map(self):
+        """Each kind of ship is drawn by CommsUnit's code, and a wing in ground craft (AIS types 20 to 29) has its own shape."""
+        folder = os.path.join(os.path.dirname(os.path.abspath(s.__file__)), "symbols")
+        files = {}
+        for n in s.SYMBOLS:
+            with open(os.path.join(folder, n), "rb") as f:
+                files[n] = f.read()
+        js = real_leaflet()
+        self.page.route("**/lib/leaflet.js", lambda r: r.fulfill(body=js, content_type="application/javascript"))
+        self.page.route("**/tiles/**", lambda r: r.abort())
+        kinds = [20, 29, 30, 35, 36, 50, 51, 52, 55, 58, 60, 70, 80, 0, None]
+        ships = [{"mmsi": i + 1, "name": "", "kind": "Ship", "type": t, "nav": 0, "len": 30, "sog": 40 if t == 20 else 8, "cog": 90, "heading": 90,
+                  "lat": 47.3 + i / 25, "lon": -122.6, "dest": "", "age": 5} for i, t in enumerate(kinds)]
+        with mock.patch.object(s, "map_data", lambda: dict(MAP, aircraft=[], ships=ships)), mock.patch.dict(s._symbols, files):
+            self.open("/")
+            self.page.wait_for_function("n => Object.keys(markers).length === n", arg=len(kinds))
+            html = {t: self.page.evaluate("i => markers['s' + i].getElement().innerHTML", i + 1) for i, t in enumerate(kinds)}
+            for t in kinds:
+                self.assertIn("shico", html[t], t)
+                self.assertEqual('class="wake"' in html[t], t in (20, 29), t)
+            if os.environ.get("SHOT"):
+                self.page.screenshot(path=os.environ["SHOT"])
+            old = self.page.evaluate("() => { const e = markers.s9.getElement().firstElementChild; render(last); return e === markers.s9.getElement().firstElementChild; }")
+            self.assertTrue(old)                    # drawn again with nothing new: left alone, so its lights don't start over
+
     def test_ships_fade_when_not_heard(self):
         folder = os.path.join(os.path.dirname(os.path.abspath(s.__file__)), "symbols")
         files = {}

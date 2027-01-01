@@ -2,6 +2,14 @@
 
 All notable changes to Pi SkyHarbor Feeder (formerly pi-sdr-feeder). Newest first.
 
+## 2.16.5 — 2027-01-01
+
+- **The map draws ships and the rest with CommsUnit 3.95.0's code** (it was 3.67.0).
+- **Wing in ground craft have their own symbol,** with a wake, and a flashing red light above 30 knots. They were drawn as an ordinary vessel.
+- **Ships hold still if your device is set to reduce motion:** that now covers all the color changes on their hulls.
+- The Pi downloads the new drawing code once after the update. Until it has, the map shows simple shapes, then reloads by itself.
+- Tested with simulated ships, aircraft and APRS stations in Chrome, not on a real Pi.
+
 ## 2.16.4 — 2026-12-31
 
 - **Ships on the map fade after 10 minutes without a message,** so an old position doesn't look current. They return to full brightness when heard again, and still come off the map after 30 minutes. Buoys and base stations don't fade.
