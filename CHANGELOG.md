@@ -2,6 +2,12 @@
 
 All notable changes to Pi SkyHarbor Feeder (formerly pi-sdr-feeder). Newest first.
 
+## 2.16.6 — 2027-01-01
+
+- **More Coast Guard ships are drawn as Coast Guard.** A ship whose name starts with CG now also counts when its AIS type is "other" (90 or higher), or when its name is one of the cutters CommsUnit lists. CG HEALY, which sends "other", was drawn as an ordinary vessel.
+- The map's drawing code is now CommsUnit 3.95.2's (it was 3.95.0). The Pi downloads it once after the update. Until it has, the map shows simple shapes, then reloads by itself.
+- Tested with simulated ships in Chrome, not on a real Pi.
+
 ## 2.16.5 — 2027-01-01
 
 - **The map draws ships and the rest with CommsUnit 3.95.0's code** (it was 3.67.0).

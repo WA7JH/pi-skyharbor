@@ -253,6 +253,31 @@ class Pages(unittest.TestCase):
             old = self.page.evaluate("() => { const e = markers.s9.getElement().firstElementChild; render(last); return e === markers.s9.getElement().firstElementChild; }")
             self.assertTrue(old)                    # drawn again with nothing new: left alone, so its lights don't start over
 
+    def test_coast_guard_cutters_on_the_map(self):
+        """CG HEALY sends AIS type 90 ("other"), and was drawn as an ordinary vessel."""
+        folder = os.path.join(os.path.dirname(os.path.abspath(s.__file__)), "symbols")
+        files = {}
+        for n in s.SYMBOLS:
+            with open(os.path.join(folder, n), "rb") as f:
+                files[n] = f.read()
+        js = real_leaflet()
+        self.page.route("**/lib/leaflet.js", lambda r: r.fulfill(body=js, content_type="application/javascript"))
+        self.page.route("**/tiles/**", lambda r: r.abort())
+        red, white, black = "#C8202A", "#F2F4F6", "#23282D"                 # hulls: icebreaker, cutter, buoy tender
+        kinds = [("CG HEALY", 90, red), ("CG TESTER", 90, white), ("CGC WILLOW", 70, black), ("CG TESTER", 70, None), ("HEALY", 90, None)]
+        ships = [{"mmsi": i + 1, "name": name, "kind": "Ship", "type": t, "nav": 0, "len": 128, "sog": 8, "cog": 90, "heading": 90,
+                  "lat": 47.5 + i / 25, "lon": -122.6, "dest": "", "age": 5} for i, (name, t, _) in enumerate(kinds)]
+        with mock.patch.object(s, "map_data", lambda: dict(MAP, aircraft=[], ships=ships)), mock.patch.dict(s._symbols, files):
+            self.open("/")
+            self.page.wait_for_function("n => Object.keys(markers).length === n", arg=len(kinds))
+            for i, (name, t, hull) in enumerate(kinds):
+                with self.subTest(name=name, type=t):
+                    html = self.page.evaluate("i => markers['s' + i].getElement().innerHTML", i + 1)
+                    self.assertIn("shico", html)
+                    self.assertEqual("shico cg" in html, hull is not None)
+                    if hull:
+                        self.assertIn('fill="%s"' % hull, html.split("</path>")[0])
+
     def test_ships_fade_when_not_heard(self):
         folder = os.path.join(os.path.dirname(os.path.abspath(s.__file__)), "symbols")
         files = {}
